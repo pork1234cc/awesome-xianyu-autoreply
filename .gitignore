@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+release/
+*.egg-info/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual env
+.venv/
+venv/
+env/
+
+# Secrets — NEVER commit
+.env
+.env.*
+!.env.example
+cookies.json
+*cookies*.json
+credentials.json
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
+
+# Logs / runtime
+*.log
+logs/
+*.db
+*.sqlite
+*.sqlite3
+
+# OS
+Thumbs.db
+
+# Scratch
+/tmp_*
+*.tmp.json
+/frames.jsonl
+/ws_diag*.jsonl
+.video-build/
+
+# npm / ClawHub package artifacts
+*.tgz
+
+# 本机笔记与素材，不纳入提交
+/memory/
+/output/
+
+# 消息桥私有运行数据（含备份凭据和协议验证记录）
+/accounts/
+/data/
+/config.yaml
+/instance.json
+/startup-registration.json
+/.management.lock
+/runtime/
+/management/
+/backups/

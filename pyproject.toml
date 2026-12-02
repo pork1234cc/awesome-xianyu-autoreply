@@ -1,0 +1,84 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "goofish-cli"
+version = "1.0.0"
+description = "闲鱼与飞书双向回复助手。"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [{ name = "pork1234cc" }, { name = "fancy", email = "saral96@mail.com" }]
+keywords = ["xianyu", "goofish", "feishu", "reply", "bridge"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Internet :: WWW/HTTP",
+]
+dependencies = [
+  "requests[socks]>=2.31",
+  "loguru>=0.7",
+  "pyexecjs>=1.5",
+  "pyyaml>=6.0",
+  "websockets>=15,<16",
+  "python-socks[asyncio]>=2.4",
+  "playwright>=1.58.0",
+  "cryptography>=42",
+  "lark-oapi==1.6.8",
+  "python-dotenv==1.2.2",
+  "pillow>=11,<13",
+  "pywebview>=5.3",
+  "pystray>=0.19",
+  "segno>=1.6",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/pork1234cc/awesome-xianyu-autoreply"
+Repository = "https://github.com/pork1234cc/awesome-xianyu-autoreply"
+Issues = "https://github.com/pork1234cc/awesome-xianyu-autoreply/issues"
+Changelog = "https://github.com/pork1234cc/awesome-xianyu-autoreply/blob/main/CHANGELOG.md"
+Upstream = "https://github.com/fancyboi999/goofish-cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/goofish_cli", "src/goofish_bridge"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "src/",
+  "README.md",
+  "CHANGELOG.md",
+  "LICENSE",
+  "NOTICE",
+  "docs/",
+  "scripts/",
+  "tests/",
+  "uv.lock",
+  "pyproject.toml",
+  ".gitattributes",
+  ".gitignore",
+  ".python-version",
+  ".github/",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

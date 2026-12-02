@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="__THEME__" data-prefs="__PREFS__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>闲鱼自动回复 V__VERSION__</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="app">
+  <!-- 左栏：店铺账号上下排列（头像右上角未读数、右下角在线状态），底部为功能导航与服务状态；
+       “店铺账号（N）”标题固定在店铺列表上方，点击显示全部账号的会话 -->
+  <nav class="rail" aria-label="账号与功能">
+    <div class="brand"><svg class="logo" viewBox="0 0 1024 1024" aria-hidden="true"><rect x="32" y="32" width="960" height="960" rx="220" fill="#17191c"/><rect x="170" y="230" width="684" height="470" rx="197" fill="#ffd91a"/><path d="M260 660H420L230 820Z" fill="#ffd91a"/><circle cx="342" cy="465" r="62" fill="#17191c"/><circle cx="512" cy="465" r="62" fill="#17191c"/><circle cx="682" cy="465" r="62" fill="#17191c"/></svg><span>闲鱼自动回复</span></div>
+    <div class="rail-sep"></div>
+    <button type="button" id="rail-all" class="rail-all" title="显示全部账号的会话"></button>
+    <div class="accs-box">
+      <button type="button" id="more-up" class="more-unread up" hidden></button>
+      <div id="rail-accs" class="rail-accs"></div>
+      <button type="button" id="more-down" class="more-unread down" hidden></button>
+    </div>
+    <div class="rail-sep"></div>
+    <div class="rail-nav">
+      <button type="button" class="nav" data-tab="rules">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10"/><path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg>回复规则</button>
+      <button type="button" class="nav" data-tab="items">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4z"/><path d="M3 7v10l9 4 9-4V7"/><path d="M12 11v10"/></svg>商品资料</button>
+      <button type="button" class="nav" data-tab="knowledge">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5z"/></svg>知识库</button>
+      <button type="button" class="nav" data-tab="decisions">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>回复记录</button>
+      <button type="button" class="nav" data-tab="settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>系统设置</button>
+      <button type="button" class="nav" id="bridge-nav" title="服务运行状态与启停">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg><span id="bridge-nav-text">读取中…</span></button>
+    </div>
+  </nav>
+
+  <main class="content">
+    <div id="config-hint" class="notice hidden"></div>
+
+    <!-- 会话工作台：会话列表 / 聊天 / 订单与商品信息栏 -->
+    <section id="tab-chats" class="tab active workspace">
+      <section class="col chat-list" aria-label="会话列表">
+        <div class="list-head">
+          <div class="acc-title">
+            <button type="button" id="list-fold" class="icon-btn list-fold-btn" aria-label="收起会话列表" title="收起会话列表">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6l-6 6 6 6M18 6l-6 6 6 6"/></svg></button>
+            <h1 id="list-title">全部账号</h1>
+            <span id="list-state" class="state idle"></span>
+            <label id="list-switch" class="switch"><input type="checkbox" id="list-auto"> <span>自动回复</span></label>
+          </div>
+          <div class="search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>
+            <input id="chat-name" class="field" type="search" maxlength="50" placeholder="搜索买家昵称" aria-label="搜索买家昵称">
+          </div>
+          <div id="stage-tabs" class="stage-tabs" role="tablist" aria-label="按订单状态筛选"></div>
+        </div>
+        <div id="chats" class="chats"></div>
+      </section>
+
+      <section id="chat-view" class="chat-view" aria-label="聊天">
+        <div id="chat-empty" class="empty">选择左侧会话</div>
+        <div id="chat-header" class="chat-header hidden"></div>
+        <div id="transcript" class="transcript hidden"></div>
+        <div id="image-preview" class="image-preview hidden">
+          <img id="image-preview-img" alt="待发送图片">
+          <span id="image-preview-name" class="muted"></span>
+          <button id="image-send" type="button" class="btn sm primary">发送图片</button>
+          <button id="image-cancel" type="button" class="btn sm">取消</button>
+        </div>
+        <form id="reply-form" class="composer hidden">
+          <div class="comp-box">
+            <textarea id="reply-text" rows="3" maxlength="2000" placeholder="输入回复，Enter 发送，Shift+Enter 换行" aria-label="人工回复"></textarea>
+            <div class="comp-foot">
+              <button id="image-pick" type="button" class="icon-btn" aria-label="发送图片" title="发送图片（也可 Ctrl+V 粘贴截图或拖入图片）">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M20 16l-5-5-8 8"/></svg></button>
+              <input id="reply-image" type="file" accept="image/png,image/jpeg" hidden>
+              <button type="submit" class="btn primary">发送</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <aside id="ctx" class="ctx" aria-label="订单与商品">
+        <div id="ctx-empty" class="empty">选择会话后显示订单与商品</div>
+        <div id="ctx-body" class="ctx-body hidden">
+          <div class="card">
+            <div class="card-head"><h3>订单</h3><span id="ctx-stage"></span>
+              <button type="button" id="ctx-close" class="icon-btn ctx-close" aria-label="收起订单栏" title="收起订单栏">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+            <form id="ship-form" class="ship">
+              <label class="kv-label">订单号 <input id="ship-order" class="field" inputmode="numeric" maxlength="25" placeholder="自动识别或手动填写"></label>
+              <button id="ship-button" type="submit" class="btn primary">无需物流发货</button>
+              <span id="ship-status" class="muted"></span>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>商品</h3><button type="button" id="ctx-item-edit" class="link">编辑商品资料</button></div>
+            <button type="button" id="item-detail-button" class="pic" title="查看商品详情">
+              <img id="ctx-pic" class="hidden" alt="商品主图" referrerpolicy="no-referrer">
+              <span id="ctx-pic-empty">暂无主图</span>
+            </button>
+            <div class="item-line"><span id="ctx-item-title" class="item-title"></span><span id="ctx-item-price" class="item-price"></span></div>
+          </div>
+          <div class="card">
+            <h3>本会话自动回复</h3>
+            <div class="mode-row">
+              <label class="switch"><input type="checkbox" id="chat-auto"> <span>自动回复</span></label>
+              <div id="ctx-mode-actions" class="row-acts"></div>
+            </div>
+            <div id="ctx-mode" class="mode-text"></div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <section id="tab-rules" class="tab page">
+      <div class="page-in">
+        <div class="page-head">
+          <h1>回复规则</h1>
+          <div class="row"><button id="new-rule" class="btn primary">新增规则</button></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><div id="rule-tabs" class="rule-tabs" role="tablist" aria-label="按类型筛选"></div></div>
+          <div class="tbl-wrap">
+            <table class="table">
+              <thead><tr><th>类型</th><th>范围</th><th>关键词</th><th>匹配</th><th>回复</th><th>每会话一次</th><th>状态</th><th></th></tr></thead>
+              <tbody id="rules"></tbody>
+            </table>
+          </div>
+          <div class="pager items-pager">
+            <button id="rules-prev" type="button" class="btn sm">上一页</button>
+            <span id="rules-page" class="muted"></span>
+            <button id="rules-next" type="button" class="btn sm">下一页</button>
+            <select id="rules-size" class="field" aria-label="每页条数">
+              <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
+            </select>
+            <span id="rules-total" class="muted"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-items" class="tab page">
+      <div class="page-in">
+        <div class="page-head">
+          <h1>商品资料</h1>
+          <div class="row"><div id="sync-picker" class="picker"><button id="sync-pick" type="button" class="btn picker-btn" aria-haspopup="true" aria-expanded="false" title="选择要同步商品的闲鱼账号，可多选">选择账号</button><div id="sync-menu" class="picker-menu hidden"></div></div><button id="sync-items" class="btn" title="从所选账号绑定的比特窗口读取在售商品的标题、价格和闲鱼描述；窗口未打开时以无头模式临时打开，读完自动关闭">同步商品</button><button id="new-item" class="btn primary">新增商品资料</button></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>商品列表</h2><span id="items-count" class="chip"></span></div>
+          <div class="tbl-wrap">
+            <table class="table">
+              <thead><tr><th>商品 ID</th><th>标题</th><th>价格</th><th>资料</th><th>账号</th><th>更新时间</th><th></th></tr></thead>
+              <tbody id="item-notes"></tbody>
+            </table>
+          </div>
+          <div class="pager items-pager">
+            <button id="items-prev" type="button" class="btn sm">上一页</button>
+            <span id="items-page" class="muted"></span>
+            <button id="items-next" type="button" class="btn sm">下一页</button>
+            <select id="items-size" class="field" aria-label="每页条数">
+              <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
+            </select>
+            <span id="items-total" class="muted"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-knowledge" class="tab page">
+      <div class="page-in">
+        <div class="page-head">
+          <h1>知识库</h1>
+          <div class="row"><button id="knowledge-open" type="button" class="btn">打开</button><button id="knowledge-import" type="button" class="btn">导入</button><input id="knowledge-file" type="file" accept=".md,.txt,.docx" class="hidden"><button id="knowledge-organize" type="button" class="btn primary">整理</button></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>待补充</h2><span id="kb-count" class="chip"></span></div>
+          <div class="tbl-wrap">
+            <table class="table kb-table">
+              <thead><tr><th>问题</th><th>答案</th><th>写入</th><th>次数</th><th></th></tr></thead>
+              <tbody id="kb-suggestions"></tbody>
+            </table>
+          </div>
+          <div class="pager items-pager">
+            <button id="kb-prev" type="button" class="btn sm">上一页</button>
+            <span id="kb-page" class="muted"></span>
+            <button id="kb-next" type="button" class="btn sm">下一页</button>
+            <select id="kb-size" class="field" aria-label="每页条数">
+              <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
+            </select>
+            <span id="kb-total" class="muted"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-decisions" class="tab page">
+      <div class="page-in">
+        <div class="page-head">
+          <h1>回复记录</h1>
+          <div class="row"><span id="clear-decisions"></span></div>
+        </div>
+        <div class="panel">
+          <div class="tbl-wrap">
+            <table class="table">
+              <thead><tr><th>时间</th><th>账号</th><th>买家</th><th>消息</th><th>处理</th><th>操作</th></tr></thead>
+              <tbody id="decisions"></tbody>
+            </table>
+          </div>
+          <div class="pager items-pager">
+            <button id="decisions-prev" type="button" class="btn sm">上一页</button>
+            <span id="decisions-page" class="muted"></span>
+            <button id="decisions-next" type="button" class="btn sm">下一页</button>
+            <select id="decisions-size" class="field" aria-label="每页条数">
+              <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
+            </select>
+            <span id="decisions-total" class="muted"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="tab page">
+      <div class="page-in">
+        <div class="page-head"><h1>系统设置</h1></div>
+        <div class="settings-layout">
+          <div class="snav" role="tablist" aria-label="设置分类">
+            <div class="snav-label">账号</div>
+            <button type="button" class="on" data-section="accounts">闲鱼账号</button>
+            <button type="button" data-section="windows">监控窗口</button>
+            <div class="snav-label">运行参数</div>
+            <button type="button" data-section="ai">AI 模型</button>
+            <button type="button" data-section="sync">消息同步</button>
+            <button type="button" data-section="feishu">飞书推送</button>
+            <div class="snav-label">系统</div>
+            <button type="button" data-section="guide">使用教程</button>
+            <button type="button" data-section="theme">切换主题</button>
+            <button type="button" data-section="about">关于</button>
+          </div>
+          <div>
+            <div id="section-accounts" class="panel section" data-panel="accounts">
+              <div id="accounts"></div>
+              <div class="pager items-pager">
+                <button id="accounts-prev" type="button" class="btn sm">上一页</button>
+                <span id="accounts-page" class="muted"></span>
+                <button id="accounts-next" type="button" class="btn sm">下一页</button>
+                <select id="accounts-size" class="field" aria-label="每页条数">
+                  <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
+                </select>
+                <span id="accounts-total" class="muted"></span>
+              </div>
+            </div>
+
+            <!-- 比特地址在监控窗口页顶部；比特、AI 模型、消息同步三个表单共用 /api/settings，保存时由 app.js 补齐本页以外的字段 -->
+            <div class="panel section settings hidden" data-panel="windows">
+              <form id="bitbrowser-form" class="window-api" autocomplete="off">
+                <label for="set-bitbrowser-url">比特地址</label>
+                <input id="set-bitbrowser-url" name="bitbrowser_api_url" class="field" maxlength="200" placeholder="http://127.0.0.1:54345" required>
+                <span class="msg" data-hint=""></span>
+                <div class="row-acts">
+                  <button id="bitbrowser-test" type="button" class="btn">测试连接</button>
+                  <button type="submit" class="btn">保存地址</button>
+                </div>
+              </form>
+              <form id="windows-form" class="window-select" autocomplete="off">
+                <div class="window-toolbar">
+                  <select id="windows-group" class="field" aria-label="按分组筛选"></select>
+                  <span id="windows-count" class="muted"></span>
+                  <div class="row-acts">
+                    <button id="windows-refresh" type="button" class="btn">刷新列表</button>
+                    <button data-bridge="restart" type="button" class="btn hidden" id="windows-restart">重启生效</button>
+                    <button type="submit" class="btn primary" id="windows-save">保存勾选</button>
+                  </div>
+                </div>
+                <div class="window-table">
+                  <table class="table">
+                    <thead><tr><th><label class="window-check"><input id="windows-all" type="checkbox">选择</label></th><th>序号</th><th>窗口名称</th><th>分组</th><th>状态</th></tr></thead>
+                    <tbody id="windows-list"></tbody>
+                  </table>
+                </div>
+                <div class="pager">
+                  <button id="windows-prev" type="button" class="btn sm">上一页</button>
+                  <span id="windows-page" class="muted"></span>
+                  <button id="windows-next" type="button" class="btn sm">下一页</button>
+                  <select id="windows-size" class="field" aria-label="每页条数">
+                    <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
+                  </select>
+                  <span id="windows-total" class="muted"></span>
+                </div>
+                <p id="windows-error" class="error"></p>
+              </form>
+            </div>
+
+            <form id="ai-form" class="panel sp hidden" data-panel="ai" autocomplete="off">
+              <div class="sp-body">
+                <div class="frow">
+                  <label class="lab" for="set-ai-provider">服务商</label>
+                  <div class="ctl"><select id="set-ai-provider" name="ai_provider" class="field"></select></div>
+                </div>
+                <div id="ai-url-row" class="frow hidden">
+                  <label class="lab" for="set-ai-url">接口地址</label>
+                  <div class="ctl"><input id="set-ai-url" name="ai_base_url" class="field" maxlength="200" placeholder="https://api.example.com/v1" required></div>
+                </div>
+                <div class="frow">
+                  <label class="lab" for="set-ai-model-pick">模型</label>
+                  <div class="ctl">
+                    <div class="inline">
+                      <select id="set-ai-model-pick" class="field" aria-label="选择模型"></select>
+                      <input id="set-ai-model" name="ai_model" class="field" maxlength="100" placeholder="模型名" aria-label="模型名">
+                    </div>
+                  </div>
+                </div>
+                <div class="frow">
+                  <label class="lab" for="set-ai-key">API 密钥</label>
+                  <div class="ctl">
+                    <div class="inline">
+                      <input id="set-ai-key" name="ai_api_key" class="field" type="password" maxlength="200">
+                      <button id="settings-key-toggle" type="button" class="btn">显示</button>
+                    </div>
+                    <span id="settings-key-current" class="muted"></span>
+                  </div>
+                </div>
+              </div>
+              <div class="sp-foot">
+                <span class="msg" data-hint=""></span>
+                <button id="ai-test" type="button" class="btn">测试</button>
+                <button type="submit" class="btn primary">保存</button>
+              </div>
+            </form>
+
+            <form id="sync-form" class="panel sp hidden" data-panel="sync" autocomplete="off">
+              <div class="sp-body">
+                <div class="group">
+                  <h3 class="group-title">同步</h3>
+                  <div class="frow">
+                    <label class="lab" for="set-history-days">同步天数</label>
+                    <div class="ctl"><div class="inline">
+                      <input id="set-history-days" name="history_days" class="field narrow" type="number" min="1" max="90" step="1" required>
+                      <span class="unit">天</span>
+                    </div></div>
+                  </div>
+                  <div class="frow">
+                    <label class="lab" for="set-sync-concurrency">同步并发数<span class="tag-restart">重启生效</span></label>
+                    <div class="ctl"><div class="inline">
+                      <input id="set-sync-concurrency" name="sync_concurrency" class="field narrow" type="number" min="1" max="10" step="1" required>
+                      <span class="unit">个窗口</span>
+                    </div></div>
+                  </div>
+                </div>
+                <div class="group">
+                  <h3 class="group-title">存储</h3>
+                  <div class="frow">
+                    <label class="lab" for="set-retention-days">保留天数</label>
+                    <div class="ctl">
+                      <select id="set-retention-days" name="retention_days" class="field narrow">
+                        <option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="sp-foot">
+                <span class="msg" data-hint=""></span>
+                <button data-bridge="restart" type="button" class="btn hidden">重启服务</button>
+                <button type="submit" class="btn primary">保存</button>
+              </div>
+            </form>
+
+            <form id="feishu-form" class="panel sp hidden" data-panel="feishu" autocomplete="off">
+              <div class="sp-body steps">
+                <div id="feishu-step-cred" class="step">
+                  <span class="num">1</span>
+                  <div>
+                    <div class="step-head"><h3>创建机器人</h3><button id="feishu-register-start" type="button" class="btn sm">扫码创建</button></div>
+                    <p id="feishu-app" class="muted step-note"></p>
+                    <div id="feishu-register" class="step-box register-box hidden">
+                      <div id="feishu-register-qr" class="register-qr"></div>
+                      <div class="bind-actions">
+                        <button id="feishu-register-cancel" type="button" class="btn">取消</button>
+                        <span id="feishu-register-text" class="muted"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div id="feishu-step-bind" class="step">
+                  <span class="num">2</span>
+                  <div>
+                    <div class="step-head"><h3>绑定本人</h3><span id="feishu-binding" class="state"></span></div>
+                    <div id="feishu-bind-box" class="step-box">
+                      <div class="bind-actions">
+                        <button id="feishu-bind-cancel" type="button" class="btn hidden">取消</button>
+                        <button id="feishu-bind-start" type="button" class="btn hidden">开始绑定</button>
+                        <span id="feishu-bind-text" class="muted"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div id="feishu-step-enable" class="step">
+                  <span class="num">3</span>
+                  <div>
+                    <div class="step-head"><h3>启用推送</h3><span class="tag-restart">重启生效</span></div>
+                    <label class="switch"><input type="checkbox" name="enabled"><span>启用飞书推送</span></label>
+                    <p class="muted step-note">开启后全部账号的自动回复将关闭</p>
+                  </div>
+                </div>
+              </div>
+              <div class="sp-foot">
+                <span class="msg" data-hint=""></span>
+                <button data-bridge="restart" type="button" class="btn hidden">重启服务</button>
+                <button type="submit" class="btn primary">保存</button>
+              </div>
+            </form>
+
+            <div id="section-about" class="panel sp hidden" data-panel="about">
+              <div class="sp-body tight">
+                <div class="kv">
+                  <span class="k">当前版本</span>
+                  <span>V__VERSION__</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 主题即点即生效，存数据目录 ui_prefs.json（/api/ui/prefs），由服务端写进 <html data-theme> -->
+            <div class="panel sp hidden" data-panel="theme">
+              <div class="sp-body tight">
+                <div class="kv">
+                  <span class="k">主题</span>
+                  <span>
+                    <span class="seg" role="radiogroup" aria-label="主题">
+                      <button type="button" role="radio" data-theme-value="system">跟随系统</button>
+                      <button type="button" role="radio" data-theme-value="light">浅色</button>
+                      <button type="button" role="radio" data-theme-value="dark">深色</button>
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 使用教程：给使用者的全部说明都在这里，不另附说明文档；功能或界面文字改了要同步改这里。
+                 卡片由 app.js 按下面每个 section 的标题生成，点卡片只显示对应一节。 -->
+            <div class="guide hidden" data-panel="guide">
+              <div id="guide-cards" class="guide-cards"></div>
+              <div id="guide-detail" class="panel sp hidden">
+              <div class="panel-head"><button id="guide-back" type="button" class="btn sm">返回</button><h2 id="guide-title"></h2></div>
+              <div class="sp-body">
+                <section class="group">
+                  <h3 class="group-title">首次使用</h3>
+                  <ol>
+                    <li>打开比特浏览器并登录，在要接入的窗口里登录闲鱼账号。</li>
+                    <li>到<b>系统设置 → 监控窗口</b>，点<b>测试连接</b>确认比特地址可用，勾选要接入的窗口，点<b>保存勾选</b>。</li>
+                    <li>到<b>系统设置 → AI 模型</b>，选择服务商和模型，填写 API 密钥，点<b>测试</b>确认可用后保存。每家的密钥分开保存，切换服务商后切回来不用重填。不用 AI 可以不填，自动回复只用关键词和默认回复。</li>
+                    <li>点左下角的服务状态，在弹出的面板里点<b>启动</b>。账号上线后，左侧头像右下角显示在线。</li>
+                    <li>打开自动回复：服务面板里的<b>全部账号自动回复</b>一次开关全部账号；点左侧某个店铺后，会话列表顶部的<b>自动回复</b>只管这个账号。自动回复默认关闭。</li>
+                  </ol>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">回复客户</h3>
+                  <ul>
+                    <li>点左侧店铺看这个账号的会话，点<b>店铺账号</b>看全部账号。有新消息还没看的会话排在前面。</li>
+                    <li>会话列表上方可以按买家昵称搜索，按订单状态筛选。</li>
+                    <li>输入框里 Enter 发送，Shift+Enter 换行。发图片：点图片按钮、Ctrl+V 粘贴截图，或把图片拖进聊天区，支持 PNG、JPG。</li>
+                    <li>聊天记录上点右键可以复制文字、复制图片或另存图片；输入框上点右键可以剪切、复制、粘贴。</li>
+                    <li>右侧显示订单和商品。不用寄快递的订单点<b>无需物流发货</b>；点<b>编辑商品资料</b>补充这个商品的说明。</li>
+                    <li>在闲鱼 App 上回复的内容也会显示在这里。</li>
+                  </ul>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">自动回复怎么工作</h3>
+                  <ul>
+                    <li>先按<b>回复规则</b>里的关键词回复；没有命中交给 AI；AI 没填或回复失败时用默认回复。</li>
+                    <li>买家连发几条，等 5 秒没有新消息后，只回复最新一条。</li>
+                    <li>人工优先：你回复过的会话（在本程序或闲鱼 App 回复都算），买家再发消息时先等 30 秒，你在这期间回复了就不再自动回复。</li>
+                    <li>议价：AI 最多应对 3 次，之后固定回复“已经是最低价啦，喜欢的话可以直接拍下哦～”，AI 不会让价。</li>
+                    <li>AI 回答问题只依据<b>商品资料</b>和<b>知识库</b>里写的内容，两边不一致时以商品资料为准。</li>
+                    <li>只想停某一个买家：在会话右侧关掉<b>本会话自动回复</b>，一直不自动回复，直到再打开；也可以点<b>暂停 30 分钟</b>。</li>
+                    <li>某条消息没有自动回复，到<b>回复记录</b>查看原因。</li>
+                  </ul>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">回复规则</h3>
+                  <ul>
+                    <li><b>关键词回复</b>：买家消息包含关键词（或选“精确”时整句相同）就回复设定的内容。多个关键词用逗号、顿号或换行分开。</li>
+                    <li><b>默认回复</b>：关键词和 AI 都没有回复时使用，可设为每个会话只回复一次。</li>
+                    <li>范围：全局对全部账号生效，账号、商品只对指定的账号或商品生效。范围越小越优先。</li>
+                    <li>首次打开时已内置常见咨询的规则，可以修改或删除，删除后不会再自动补回。</li>
+                  </ul>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">商品资料</h3>
+                  <ul>
+                    <li>点<b>选择账号</b>勾选账号，再点<b>同步商品</b>，从比特窗口读取在售商品的标题、价格和闲鱼描述。读描述时每个商品要隔几秒，第一次同步较慢，之后只读新商品和有变化的商品。</li>
+                    <li>在资料里写清这个商品的规格、成色、配件等，AI 会据此回答买家的商品问题。全店通用的发货、售后等写在<b>知识库</b>。</li>
+                    <li>商品下架或卖出后，已填的资料不会删除。</li>
+                  </ul>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">知识库</h3>
+                  <ul>
+                    <li>在左侧<b>知识库</b>页点<b>打开</b>，在弹出的记事本里写全店通用的内容，如发货、快递、退换、常见问题。全部账号共用一份。</li>
+                    <li>已有现成的资料，点<b>导入</b>选择 .md、.txt 或 Word（.docx）文件，内容接在知识库末尾，原内容先备份到 data 文件夹的 backups 里。Word 里设成标题样式的段落会自动变成标题，图片不导入。</li>
+                    <li>每个主题用一个标题开头，例如“# 发货”，标题下面写具体内容。标题末尾写“（常驻）”的段落每次回复都会带上。</li>
+                    <li>保存后下一条回复即生效，不用重启服务。</li>
+                    <li>内容较多时 AI 只看目录，按买家的问题挑相关段落读，所以标题要写清楚。</li>
+                    <li>越用越全：隔几天点一次<b>整理</b>，AI 会从上次整理以来的聊天里找出两类内容放进<b>待补充</b>——AI 没答上的问题，和你亲手回答过的问题。已经写过的、闲聊、对个别买家的让价不会列出。聊天多时整理要等一两分钟。</li>
+                    <li>待补充的每一条可以先改答案再点<b>采纳</b>：全店通用的写进知识库的“常见问题”一段，某个商品的写进该商品资料。没答上的问题要你填好答案才能采纳。不需要的点<b>忽略</b>，以后不再列出。</li>
+                  </ul>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">系统设置</h3>
+                  <ul>
+                    <li><b>闲鱼账号</b>：查看已接入的账号。<b>重新连接</b>只重启这一个账号。删除账号要先停止服务，删除后该账号的会话和记录不能恢复。</li>
+                    <li><b>监控窗口</b>：取消勾选只停止监控，本地数据保留，重新勾选即可恢复。改完点<b>重启生效</b>。</li>
+                    <li><b>消息同步</b>：同步天数决定启动时补拉几天内有新消息的会话；超过保留天数的旧消息会被清理。</li>
+                    <li><b>飞书推送</b>：外出时在飞书里收客户消息并回复，先停止服务，点“扫码创建”用飞书扫码建好机器人；机器人会私聊你，回复任意内容即完成绑定，最后启用。飞书和自动回复只能开一个：开启飞书会关闭全部账号的自动回复，开启自动回复也会关闭飞书。</li>
+                    <li>带<b>重启生效</b>标记的设置，保存后要重启服务才生效。</li>
+                  </ul>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">日常使用</h3>
+                  <ul>
+                    <li>点窗口右上角的关闭只是收到右下角托盘，服务照常运行。单击托盘图标重新打开，右键托盘图标选<b>停止并退出</b>才会真正退出。</li>
+                    <li>电脑要保持开机、联网、不休眠。比特浏览器要一直开着，窗口可以不显示。</li>
+                    <li>程序旁边的 data 文件夹保存账号和全部数据，不要发给别人。备份或换电脑时先停止服务，再复制整个文件夹。</li>
+                    <li>升级：先停止并退出，用新程序替换旧程序，data 文件夹保留不动。</li>
+                  </ul>
+                </section>
+                <section class="group">
+                  <h3 class="group-title">常见问题</h3>
+                  <ul>
+                    <li>账号显示“需检查登录”：到对应的比特窗口登录闲鱼，再到<b>闲鱼账号</b>点<b>重新连接</b>。</li>
+                    <li>改了设置没生效：看设置项是否带<b>重启生效</b>，是的话重启服务。</li>
+                    <li>收不到新消息：确认服务已启动、账号在线、比特浏览器开着。</li>
+                  </ul>
+                </section>
+              </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 运行状态弹层：服务启停、全部账号自动回复与运行信息（原顶栏与概览页） -->
+  <div id="bridge-pop" class="pop hidden" role="dialog" aria-label="运行状态">
+    <div class="pop-head">
+      <h3>服务</h3><span id="bridge-pill" class="state idle">读取中…</span>
+      <button data-bridge="start" class="btn sm">启动</button>
+      <button data-bridge="restart" class="btn sm">重启</button>
+      <button data-bridge="stop" class="btn sm danger">停止</button>
+      <button type="button" id="bridge-pop-close" class="icon-btn" aria-label="关闭">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <label class="switch" title="一键开启或关闭全部账号的自动回复（默认关闭）；人工回复不受影响">
+      <input type="checkbox" id="global-switch"> <span>全部账号自动回复</span>
+    </label>
+    <div id="runtime" class="kv"></div>
+  </div>
+  <!-- 操作结果与错误提示：原顶栏常驻文字改为右下角提示条 -->
+  <div id="toast" class="toast hidden" role="status"></div>
+  <!-- 聊天记录右键菜单：菜单项由 app.js 按点中的文字或图片生成 -->
+  <div id="chat-menu" class="chat-menu hidden" role="menu"></div>
+</div>
+
+  <dialog id="rule-dialog">
+    <form id="rule-form" method="dialog">
+      <h3 id="rule-title">关键词规则</h3>
+      <input type="hidden" name="rule_id">
+      <label>类型
+        <select name="kind" class="field"><option value="keyword">关键词回复</option><option value="default">默认回复</option></select>
+      </label>
+      <label>范围
+        <select name="scope" class="field">
+          <option value="global">全局</option><option value="account">账号</option><option value="item">商品</option>
+        </select>
+      </label>
+      <label class="scope-account">账号 <select name="account_key" class="field"></select></label>
+      <label class="scope-item">商品 ID <input name="item_id" class="field" inputmode="numeric"></label>
+      <label class="keyword-only">关键词（逗号、顿号或换行分隔）<textarea name="keywords" class="field" rows="2"></textarea></label>
+      <label class="keyword-only">匹配方式
+        <select name="match_mode" class="field"><option value="contains">包含</option><option value="exact">精确（整句相同）</option></select>
+      </label>
+      <label>回复内容 <textarea name="reply" class="field" rows="4" maxlength="2000"></textarea></label>
+      <label class="default-only check"><input type="checkbox" name="once_per_chat" checked> 每个会话只回复一次</label>
+      <label class="check"><input type="checkbox" name="enabled" checked> 启用</label>
+      <p id="rule-error" class="error"></p>
+      <div class="actions">
+        <button value="cancel" class="btn" formnovalidate>取消</button>
+        <button id="rule-save" value="save" class="btn primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="account-dialog">
+    <form id="account-form" method="dialog">
+      <h3>删除账号</h3>
+      <p id="account-summary"></p>
+      <ul class="muted">
+        <li>比特浏览器里的窗口不受影响，重新勾选会作为新账号接入。</li>
+        <li>该账号的会话、回复记录、专属规则和商品资料一并删除，不能恢复。</li>
+      </ul>
+      <p id="account-error" class="error"></p>
+      <div class="actions">
+        <button value="cancel" class="btn" formnovalidate>取消</button>
+        <button value="delete" class="btn danger">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="item-dialog">
+    <form id="item-form" method="dialog">
+      <h3 id="item-title">商品资料</h3>
+      <label>商品 ID <input name="item_id" class="field" inputmode="numeric" maxlength="20" required></label>
+      <label>商品标题（可选） <input name="title" class="field" maxlength="100"></label>
+      <label>价格（元） <input name="price" class="field" inputmode="decimal" maxlength="12" placeholder="如 9.9"></label>
+      <label>所属账号（可选） <select name="account_key" class="field"></select></label>
+      <label id="item-desc-row" class="hidden">闲鱼描述
+        <textarea id="item-desc" class="field" rows="6" readonly></textarea>
+      </label>
+      <label>资料（价格和资料至少填一项，最多 2000 字）
+        <textarea name="notes" class="field" rows="10" maxlength="2000" placeholder="示例：主要功能……；适用环境……；价格说明（是否可议价、试用规则）……；发货/交付方式……；售后说明……"></textarea>
+      </label>
+      <p id="item-error" class="error"></p>
+      <div class="actions">
+        <button value="cancel" class="btn" formnovalidate>取消</button>
+        <button value="save" class="btn primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="detail-dialog">
+    <form method="dialog">
+      <h3>商品详情</h3>
+      <img id="detail-pic" class="detail-pic hidden" alt="商品主图" referrerpolicy="no-referrer">
+      <p id="detail-empty" class="muted hidden"></p>
+      <p id="detail-info"></p>
+      <div class="actions">
+        <button id="detail-edit" type="button" class="btn">编辑商品资料</button>
+        <button value="cancel" class="btn">关闭</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="/app.js"></script>
+</body>
+</html>

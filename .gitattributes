@@ -1,0 +1,19 @@
+# 固定文本换行为 LF，保证 Windows 与 CI 检出的字节一致。
+/src/** text eol=lf
+/scripts/** text eol=lf
+/docs/** text eol=lf
+/tests/** text eol=lf
+/.github/workflows/** text eol=lf
+/CHANGELOG.md text eol=lf
+/*_PLAN.md text eol=lf
+/.python-version text eol=lf
+/.gitattributes text eol=lf
+/.gitignore text eol=lf
+/pyproject.toml text eol=lf
+/uv.lock text eol=lf
+/README.md text eol=lf
+/LICENSE text eol=lf
+/NOTICE text eol=lf
+# 图标等二进制文件不做换行转换（须在上面 /src/** 之后，后写的规则优先）。
+*.ico binary
+*.png binary

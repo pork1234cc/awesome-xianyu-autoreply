@@ -1,0 +1,412 @@
+"""仅根据已实测字段规范化消息，未知结构保留异常，不猜路由。"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from goofish_bridge.goofish_adapter import normalize_id
+
+UNSUPPORTED_TEXT = "收到暂不支持解析的消息，请到闲鱼查看。"
+CARD_SUMMARIES = frozenset({
+    "[卡片消息]", "[订单消息]", "[系统消息]", "[系统通知]", "[交易消息]",
+    "[我已拍下，待付款]", "[我已付款，等待你发货]", UNSUPPORTED_TEXT,
+})
+_NOTICE_PATTERN = re.compile(r"\[[^\[\]]{1,200}\]")
+
+
+def is_notice(text):
+    """整条被方括号包住的内容（闲鱼系统提示、卡片摘要、纯表情）不是买家提问，不自动回复也不进 AI 上下文。
+
+    2026-11-20 真机：我方回复提到价格后，闲鱼会以买家 UID 推送“[不想宝贝被砍价?设置不砍价回复  ]”。
+    """
+    return isinstance(text, str) and bool(_NOTICE_PATTERN.fullmatch(text.strip()))
+
+
+_MARKUP_TAG = re.compile(r"</?[A-Za-z][^<>]{0,4000}>")
+
+
+def strip_markup(text):
+    """去掉卡片正文中的 HTML 标签，保留可见文字。
+
+    2026-11-21 正式库：如“不想宝贝被砍价? <a size=13 href="fleamarket://...">设置不砍价回复</a>”，界面曾原样显示标签。"""
+    if not isinstance(text, str) or "<" not in text:
+        return text
+    return re.sub(r"[ \t]{2,}", " ", _MARKUP_TAG.sub("", text)).strip()
+
+
+# 订单卡片首行（或方括号摘要）开头 → 订单状态。2026-11-23 正式库实见的卡片文字，按首行前缀匹配。
+_ORDER_STAGES = (
+    ("我已拍下，待付款", "待付款"),
+    ("我已付款，等待你发货", "待发货"),
+    ("你已发货", "已发货"), ("卖家已发货", "已发货"),
+    ("买家已确认收货，交易成功", "交易成功"), ("你已确认收货，交易成功", "交易成功"),
+    ("超时未付款，系统关闭了订单", "已关闭"), ("你关闭了订单", "已关闭"),
+)
+
+
+def order_stage(text):
+    """从订单卡片正文或方括号摘要识别订单状态，识别不了返回空串。
+
+    只按首行前缀匹配，调用方须限定为卡片或系统提示，买家手打的“多久发货”等不会进来。
+    小刀卡片首行是“我已小刀，待刀成”，付款后第二行为“买家已付款”。"""
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    if is_notice(text):
+        text = text[1:-1].strip()
+    lines = text.splitlines() or [""]
+    first = lines[0].strip()
+    for prefix, stage in _ORDER_STAGES:
+        if first.startswith(prefix):
+            return stage
+    if first.startswith("我已小刀") and any(line.strip() == "买家已付款" for line in lines[1:]):
+        return "待发货"
+    return ""
+
+
+_DISPLAY_ORDER = (
+    "title", "subTitle", "subtitle", "itemTitle", "statusText", "text", "content",
+    "firstLineText", "desc", "description", "summary", "detailNotice", "searchableContent",
+    "reminderContent", "tip", "tag", "timeString", "buttonText",
+)
+_DISPLAY_FIELDS = frozenset(_DISPLAY_ORDER)
+_CARD_CONTAINERS = _DISPLAY_FIELDS | frozenset({
+    "card", "cardData", "template", "templateData", "data", "body", "header", "footer",
+    "sections", "items", "list", "fields", "buttons", "button", "main", "notice",
+    "dxCard", "item", "exContent", "descInfo",
+})
+
+
+def _display_text(payload):
+    """只提取展示字段；有界遍历，不展示路由、Token、脚本及原始协议。"""
+    lines, seen = [], set()
+    remaining, visited = 4000, 0
+
+    def visit(value, field="", depth=0):
+        nonlocal remaining, visited
+        visited += 1
+        if depth > 8 or visited > 200 or remaining <= 0:
+            return
+        if isinstance(value, dict):
+            # 展示顺序固定为标题、正文、补充说明，避免上游先放按钮造成阅读混乱。
+            for name in _DISPLAY_ORDER:
+                if name in value:
+                    visit(value[name], name, depth + 1)
+            for name, child in value.items():
+                if name in _CARD_CONTAINERS and name not in _DISPLAY_FIELDS:
+                    visit(child, name, depth + 1)
+        elif isinstance(value, list):
+            for child in value[:50]:
+                visit(child, field, depth + 1)
+        elif isinstance(value, str):
+            clean = value.strip()
+            if field in _CARD_CONTAINERS and clean.startswith(("{", "[")) and len(clean) <= 65536:
+                try:
+                    nested = json.loads(clean)
+                except ValueError:
+                    pass
+                else:
+                    visit(nested, field, depth + 1)
+                    return
+            if field in _DISPLAY_FIELDS:
+                clean = strip_markup(clean)
+            if (field in _DISPLAY_FIELDS and clean and clean not in CARD_SUMMARIES
+                    and clean not in seen and not clean.startswith(("https://", "http://", "app://"))):
+                seen.add(clean)
+                line = clean[:max(0, remaining - bool(lines))]
+                if line:
+                    lines.append(line)
+                    remaining -= len(line) + (len(lines) > 1)
+
+    visit(payload)
+    return "\n".join(lines)
+
+
+def _notice_text(extension):
+    # 只读取已观察到的正文摘要字段；reminderTitle 是昵称，不能作为系统标题。
+    fields = {name: extension.get(name) for name in
+              ("detailNotice", "searchableContent", "reminderContent")}
+    return _display_text(fields)
+
+
+def _image_url(payload):
+    image = payload.get("image") if isinstance(payload, dict) else None
+    pics = image.get("pics") if isinstance(image, dict) else None
+    if not isinstance(pics, list) or len(pics) != 1 or not isinstance(pics[0], dict):
+        return ""
+    raw = pics[0].get("url")
+    if not isinstance(raw, str) or not raw or len(raw) > 2048:
+        return ""
+    url = "https:" + raw if raw.startswith("//") else raw
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.hostname != "img.alicdn.com"
+            or not parsed.path or parsed.username or parsed.password or parsed.port not in (None, 443)):
+        return ""
+    return url
+
+
+def _item_pic_url(raw):
+    """会话激活事件的商品主图 itemMainPic：只接受阿里图片 CDN（*.alicdn.com），协议相对或 http 地址补成 https。
+
+    探针库已脱敏，真实主图域名尚未实测，故放宽到 alicdn 子域；界面 CSP 同步放行。"""
+    if not isinstance(raw, str) or len(raw) > 2048:
+        return ""
+    raw = raw.strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif raw.startswith("http://"):
+        raw = "https://" + raw[7:]
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = parsed.hostname or ""
+    if (parsed.scheme != "https" or not host.endswith(".alicdn.com") or not parsed.path
+            or parsed.username or parsed.password or port not in (None, 443)):
+        return ""
+    return raw
+
+
+def profile_avatar(raw):
+    """个人主页头部接口 mtop.idle.web.user.page.head 回包里的头像 data.module.base.avatar.avatar
+    （2026-11-24 用 A3 账号实测）；与商品主图同样只接受 alicdn 并补成 https，取不到返回空串。"""
+    try:
+        url = raw["data"]["module"]["base"]["avatar"]["avatar"]
+    except (KeyError, TypeError):
+        return ""
+    return _item_pic_url(url)
+
+
+def profile_nickname(raw):
+    """个人主页头部接口回包里的闲鱼昵称 data.module.base.displayName（2026-11-25 用 A3 账号实测），
+    供界面显示本店名称；取不到或超过 50 字返回空串。"""
+    try:
+        name = raw["data"]["module"]["base"]["displayName"]
+    except (KeyError, TypeError):
+        return ""
+    name = name.strip() if isinstance(name, str) else ""
+    return name if len(name) <= 50 else ""
+
+
+def _item_id(extension):
+    """依次读取 reminderUrl 的 itemId 参数、bizTag 与 extJson 中的 itemId；只接受纯数字，取不到返回空串。"""
+    if not isinstance(extension, dict):
+        return ""
+    candidates = []
+    url = extension.get("reminderUrl")
+    if isinstance(url, str) and len(url) <= 4096:
+        candidates += parse_qs(urlsplit(url).query).get("itemId", [])
+    for field in ("bizTag", "extJson"):
+        raw = extension.get(field)
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) and len(raw) <= 65536 else raw
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            candidates.append(parsed.get("itemId"))
+    return next((str(c) for c in candidates if is_item_id(str(c or ""))), "")
+
+
+_ORDER_ID = re.compile(r"[0-9]{6,25}")
+_ITEM_ID = re.compile(r"[0-9]{1,20}")
+
+
+def is_order_id(value) -> bool:
+    """订单号：6～25 位 ASCII 数字（入站识别、发货请求与账号进程发货共用）。"""
+    return isinstance(value, str) and _ORDER_ID.fullmatch(value) is not None
+
+
+def is_item_id(value) -> bool:
+    """商品 ID：1～20 位 ASCII 数字。"""
+    return isinstance(value, str) and _ITEM_ID.fullmatch(value) is not None
+
+
+def _url_order_id(url):
+    """“去发货”等按钮链接：查询参数 orderId / bizOrderId，或 order_detail 链接的 id 参数。"""
+    if not isinstance(url, str) or len(url) > 4096 or ("order" not in url.lower()):
+        return []
+    parts = urlsplit(url.strip())
+    query = parse_qs(parts.query)
+    found = query.get("orderId", []) + query.get("bizOrderId", [])
+    if re.search(r"order[_-]detail", (parts.netloc + parts.path).lower()):
+        found += query.get("id", [])
+    return found
+
+
+def _order_id(payload, extension):
+    """订单卡片里的订单号：有界遍历链接字段，并读取扩展字段 reminderUrl。
+
+    2026-11-22 测试订单的付款卡片带“去发货”按钮，zhinianboke 从按钮 targetUrl 的 orderId= 取订单号。
+    只接受纯数字；同一张卡片出现多个不同订单号时视为不可信，返回空串。"""
+    candidates, visited = [], 0
+
+    def visit(value, depth=0):
+        nonlocal visited
+        visited += 1
+        if depth > 10 or visited > 400:
+            return
+        if isinstance(value, dict):
+            for child in value.values():
+                visit(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value[:50]:
+                visit(child, depth + 1)
+        elif isinstance(value, str):
+            clean = value.strip()
+            if clean.startswith(("{", "[")) and len(clean) <= 65536:
+                try:
+                    nested = json.loads(clean)
+                except ValueError:
+                    return
+                visit(nested, depth + 1)
+                return
+            candidates.extend(_url_order_id(clean))
+
+    visit(payload)
+    if isinstance(extension, dict):
+        candidates.extend(_url_order_id(extension.get("reminderUrl")))
+    found = {str(c) for c in candidates if is_order_id(str(c))}
+    return found.pop() if len(found) == 1 else ""
+
+
+def _session_extensions(raw):
+    """会话激活事件的 (cid, sessionInfo.extensions)；内外两层会话 ID 不一致或结构未知时返回 None。"""
+    operation = raw.get("operation") if isinstance(raw, dict) else None
+    info = operation.get("sessionInfo") if isinstance(operation, dict) else None
+    extensions = info.get("extensions") if isinstance(info, dict) else None
+    if not isinstance(extensions, dict):
+        return None
+    if "sessionId" in info and info["sessionId"] != raw.get("sessionId"):
+        return None
+    try:
+        return normalize_id(raw.get("sessionId")), extensions
+    except ValueError:
+        return None
+
+
+def session_item(raw):
+    """会话激活事件（买家从商品页进入聊天）的商品：operation.sessionInfo.extensions 的 itemId、itemTitle 与主图 itemMainPic。
+
+    只接受纯数字商品 ID，且内外两层会话 ID 一致；否则返回 None。主图不合法时留空。"""
+    session = _session_extensions(raw)
+    if session is None:
+        return None
+    cid, extensions = session
+    item_id = extensions.get("itemId")
+    if isinstance(item_id, bool) or not is_item_id(str(item_id or "")):
+        return None
+    title = extensions.get("itemTitle")
+    return {"cid": cid, "item_id": str(item_id), "title": title.strip()[:200] if isinstance(title, str) else "",
+            "pic": _item_pic_url(extensions.get("itemMainPic"))}
+
+
+def session_order(raw):
+    """会话激活事件里的订单号 operation.sessionInfo.extensions.orderId（2026-09 探针库已见该路径）。
+
+    只接受纯数字订单号，商品 ID 不合法时留空；否则返回 None。"""
+    session = _session_extensions(raw)
+    if session is None:
+        return None
+    cid, extensions = session
+    order_id = extensions.get("orderId")
+    if isinstance(order_id, bool) or not is_order_id(str(order_id or "")):
+        return None
+    item_id = extensions.get("itemId")
+    item_id = str(item_id) if not isinstance(item_id, bool) and is_item_id(str(item_id or "")) else ""
+    return {"cid": cid, "order_id": str(order_id), "item_id": item_id, "source": "session"}
+
+
+def _event(key, uid, cid, customer, source, source_time, text, nickname, kind, offline=False):
+    now = time.time()
+    valid = True
+    try:
+        cid, customer = normalize_id(cid), normalize_id(customer)
+        if not isinstance(source, str) or not source:
+            raise ValueError("缺少可信源消息 ID")
+        timestamp = int(source_time) / 1000
+        if not 946684800 < timestamp <= now + 86400:
+            raise ValueError("消息时间异常")
+    except (ValueError, TypeError):
+        timestamp, valid = None, False
+    if not isinstance(text, str):
+        text, kind, valid = "", "unsupported", False
+    if not isinstance(nickname, str):
+        nickname = "昵称未知"
+    return dict(account_key=key, account_uid=uid, cid=cid if isinstance(cid, str) else "",
+                customer_uid=customer if isinstance(customer, str) else "",
+                source_message_id=source if isinstance(source, str) else None,
+                source_time=timestamp, received_at=now, text=text or UNSUPPORTED_TEXT,
+                customer_name=nickname or "昵称未知", message_type=kind,
+                parse_state="OK" if valid else "ERROR", offline=offline)
+
+
+def from_push(decoded, key, uid):
+    one = decoded.get("1")
+    if not isinstance(one, dict) or not isinstance(one.get("10"), dict):
+        return None
+    ext = one["10"]
+    sender = ext.get("senderUserId", "")
+    identity = (one.get("1") or {}).get("1", "") if isinstance(one.get("1"), dict) else ""
+    item = _event(key, uid, one.get("2", ""), sender, one.get("3"), one.get("5"),
+                  ext.get("reminderContent", ""), ext.get("reminderTitle", ""),
+                  "text_or_summary")
+    item["item_id"] = _item_id(ext)
+    summary = ext.get("reminderContent", "")
+    if isinstance(summary, str) and (not summary.strip() or summary in CARD_SUMMARIES):
+        item["text"] = _notice_text(ext) or item["text"]
+        item["needs_history"] = True
+    if identity and (not isinstance(identity, str) or identity.removesuffix("@goofish") != sender):
+        item["parse_state"] = "ERROR"
+        item["text"] = "消息发送者字段不一致，请到闲鱼核对。"
+    return item
+
+
+def from_history(model, key, uid, offline=True):
+    message = model.get("message") if isinstance(model, dict) else None
+    message = message if isinstance(message, dict) else {}
+    ext, content = message.get("extension"), message.get("content")
+    ext = ext if isinstance(ext, dict) else {}
+    content = content if isinstance(content, dict) else {}
+    text, kind, image_url, payload = "", "unsupported", "", None
+    try:
+        custom = content.get("custom") or {}
+        if custom.get("data"):
+            payload = json.loads(base64.b64decode(custom["data"], validate=True))
+        else:
+            payload = content
+        if not isinstance(payload, dict):
+            raise ValueError("消息正文不是对象")
+        if payload.get("contentType") == 1:
+            text, kind = (payload.get("text") or {}).get("text", ""), "text"
+        elif payload.get("contentType") == 2:
+            text, kind = "客户发送了一张图片，请到闲鱼查看。", "image"
+            image_url = _image_url(payload)
+        else:
+            text = _display_text(payload)
+            if text:
+                kind = "card"
+    except (ValueError, TypeError, UnicodeDecodeError, AttributeError):
+        text = ""
+    if not text:
+        text = _notice_text(ext)
+        if text:
+            kind = "card"
+        elif isinstance(ext.get("reminderContent"), str):
+            text = ext["reminderContent"]
+    event = _event(key, uid, message.get("cid", ""), ext.get("senderUserId", ""),
+                   message.get("messageId"), message.get("createAt"), text,
+                   ext.get("reminderTitle", ""), kind, offline)
+    event["item_id"] = _item_id(ext)
+    if image_url and event["parse_state"] == "OK":
+        event["image_url"] = image_url
+    # 只从卡片取订单号：买家手打的文字（contentType 1）即使含链接也不识别。
+    if kind == "card" and event["parse_state"] == "OK":
+        order_id = _order_id(payload, ext)
+        if order_id:
+            event["order_id"] = order_id
+    return event
