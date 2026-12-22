@@ -164,6 +164,17 @@ function accountState(account, status) {
   return live ? live.state : (status.bridge.alive ? account.state : "STOPPED");
 }
 
+// 左侧账号栏：勾选了监控窗口，或服务正在运行该账号（运行中取消勾选，停止前仍显示）。
+function inRail(account, status) {
+  return account.monitored || (status.bridge.alive && (status.bridge.accounts || []).some((a) => a.key === account.account_key));
+}
+
+// “全部账号”的数量与开关开启数只算左侧账号栏里的账号；field 为 auto_reply_enabled 或 auto_ship_enabled。
+function railAuto(status, field = "auto_reply_enabled") {
+  const shown = status.accounts.filter((a) => inRail(a, status));
+  return { enabled_count: shown.filter((a) => a[field]).length, account_count: shown.length };
+}
+
 const accountOf = (key) => (state.status ? state.status.accounts.find((a) => a.account_key === key) : null);
 // 界面只显示账号名称（闲鱼昵称，取得前为比特窗口名）；编号 A1、A2 只在程序内部引用。
 const accountName = (key) => accountOf(key)?.name || "";
@@ -198,7 +209,7 @@ function renderStatus(status) {
       if (result.ok && status.control.operation !== "stop") clearRestartHints();
     }
   }
-  const auto = status.auto_reply;
+  const auto = railAuto(status);
   const globalSwitch = $("global-switch");
   // 全部开启时勾选，部分开启时显示半选；点击按当前勾选一键开启或关闭全部账号。
   globalSwitch.checked = auto.account_count > 0 && auto.enabled_count === auto.account_count;
@@ -223,8 +234,8 @@ function renderStatus(status) {
   $("runtime").replaceChildren(...rows.flatMap(([name, value]) => [h("span", { class: "k" }, name), h("span", {}, value)]));
   $("runtime").classList.toggle("hidden", rows.length === 0);
 
-  // 所选账号已被删除：回到“全部账号”。
-  if (state.account && !accountOf(state.account)) selectAccount("", false);
+  // 所选账号已被删除或不在左侧账号栏：回到“全部账号”。
+  if (state.account && !(accountOf(state.account) && inRail(accountOf(state.account), status))) selectAccount("", false);
   renderRail(status);
   renderListHead();
   renderAccountSettings(status);
@@ -244,8 +255,8 @@ function accountButton({ key, name, sub, level, unread, avatarUrl, extraClass, t
 }
 
 function renderRail(status) {
-  // 按账号编号自然排序（A2 在 A10 之前），接口按字符串排序。
-  const accounts = status.accounts.map((a) => ({ key: a.account_key, name: a.name, state: accountState(a, status),
+  // 只显示勾选监控或正在运行的账号；按账号编号自然排序（A2 在 A10 之前），接口按字符串排序。
+  const accounts = status.accounts.filter((a) => inRail(a, status)).map((a) => ({ key: a.account_key, name: a.name, state: accountState(a, status),
     auto: a.auto_reply_enabled, unread: a.unread || 0, error: a.error || "", avatar: a.avatar_url || "" }))
     .sort((a, b) => a.key.localeCompare(b.key, "zh-CN", { numeric: true }));
   // 内容未变不重建，避免每 3 秒轮询打断悬停和滚动。
@@ -316,30 +327,40 @@ function selectAccount(key, open = true) {
   refreshChats();
 }
 
-// ---------- 会话列表头：账号名、状态与本账号自动回复开关 ----------
+// ---------- 会话列表头：账号名、状态与本账号自动回复、自动发货开关 ----------
+// 单个账号时显示该账号的开关；“全部账号”时一键全开全关，部分开启显示半选。
+function renderHeadSwitch(toggle, account, field) {
+  if (account) {
+    toggle.checked = account[field];
+    toggle.indeterminate = false;
+    toggle.disabled = false;
+    return;
+  }
+  const auto = state.status ? railAuto(state.status, field) : { enabled_count: 0, account_count: 0 };
+  toggle.checked = auto.account_count > 0 && auto.enabled_count === auto.account_count;
+  toggle.indeterminate = auto.enabled_count > 0 && auto.enabled_count < auto.account_count;
+  toggle.disabled = auto.account_count === 0;
+}
+
 function renderListHead() {
   const status = state.status;
   const account = state.account ? accountOf(state.account) : null;
-  const toggle = $("list-auto");
   if (account) {
     const current = accountState(account, status);
     $("list-title").textContent = account.name;
     $("list-state").textContent = label("account", current);
     $("list-state").className = `state ${STATE_LEVEL[current] || "warn"}`;
     $("list-switch").title = "开启或关闭本账号的自动回复，人工回复不受影响";
-    toggle.checked = account.auto_reply_enabled;
-    toggle.indeterminate = false;
-    toggle.disabled = false;
+    $("ship-switch").title = "本账号的自动发货总开关，只对商品资料里开了自动发货的商品生效";
   } else {
-    const auto = status ? status.auto_reply : { enabled_count: 0, account_count: 0 };
     $("list-title").textContent = "全部账号";
-    $("list-state").textContent = `${auto.account_count} 个账号`;
+    $("list-state").textContent = `${status ? railAuto(status).account_count : 0} 个账号`;
     $("list-state").className = "state idle";
     $("list-switch").title = "一键开启或关闭全部账号的自动回复，人工回复不受影响";
-    toggle.checked = auto.account_count > 0 && auto.enabled_count === auto.account_count;
-    toggle.indeterminate = auto.enabled_count > 0 && auto.enabled_count < auto.account_count;
-    toggle.disabled = auto.account_count === 0;
+    $("ship-switch").title = "一键开启或关闭全部账号的自动发货，只对商品资料里开了自动发货的商品生效";
   }
+  renderHeadSwitch($("list-auto"), account, "auto_reply_enabled");
+  renderHeadSwitch($("list-ship"), account, "auto_ship_enabled");
 }
 
 // 自动回复与飞书只开一种：开启自动回复时后端同时关闭飞书（重启服务后断开）。
@@ -358,6 +379,12 @@ $("list-auto").addEventListener("change", (event) => {
   const payload = { enabled: event.target.checked };
   if (state.account) payload.account = state.account;
   switchAutoReply(payload);
+});
+$("list-ship").addEventListener("change", async (event) => {
+  const payload = { enabled: event.target.checked };
+  if (state.account) payload.account = state.account;
+  try { await api("/api/auto-ship", payload); } catch (error) { setMessage(error.message, true); }
+  refreshStatus();
 });
 
 async function reconnectAccount(account) {
@@ -916,15 +943,23 @@ function resetShipButton() {
   $("ship-button").textContent = "无需物流发货";
 }
 
-function renderShipStatus(shipment, error = "") {
+// 发货说明按订单商品的商品资料预填，本人改过后不再覆盖。
+function fillShipText(chat) {
+  if (state.ship.textEdited) return;
+  const item = (state.ship.items || {})[detailItemId(chat)] || {};
+  $("ship-text").value = item.delivery_text || "";
+}
+
+function renderShipStatus(shipment, error = "", hint = "") {
   const box = $("ship-status");
   if (error || !shipment) {
     box.className = error ? "bad" : "muted";
-    box.textContent = error;
+    box.textContent = error || hint;
     return;
   }
   box.className = { DONE: "ok", FAILED: "bad", RISK: "bad", UNKNOWN: "warn" }[shipment.state] || "muted";
-  box.textContent = [label("shipment", shipment.state), shipment.note, shipment.error,
+  box.textContent = [shipment.source === "auto" ? "自动" : "", label("shipment", shipment.state), shipment.note,
+    shipment.error,
     fmtTime(shipment.finished_at || shipment.requested_at)].filter(Boolean).join(" · ");
 }
 
@@ -932,18 +967,27 @@ async function refreshShipment(chat) {
   const key = chatKey(chat);
   if (state.ship.chat !== key) {
     resetShipButton();
-    state.ship = { chat: key, edited: false, armed: null, orders: [], items: {} };
+    state.ship = { chat: key, edited: false, textEdited: false, armed: null, orders: [], items: {} };
     $("ship-order").value = "";
+    $("ship-text").value = "";
+    $("ship-button").classList.remove("hidden");
+    $("ship-text-row").classList.remove("hidden");
     renderItemCard(chat);
   }
   try {
     const params = new URLSearchParams({ account: chat.account_key, cid: chat.cid });
-    const { orders, shipments, items } = await api(`/api/orders?${params}`);
+    const { orders, shipments, items, role } = await api(`/api/orders?${params}`);
     if (state.ship.chat !== key) return;
     Object.assign(state.ship, { orders, items });
     if (!state.ship.edited && orders.length) $("ship-order").value = orders[0].order_id;
+    fillShipText(chat);
     const order = $("ship-order").value.trim();
-    renderShipStatus(shipments.find((s) => s.order_id === order));
+    // 会话卡片显示本账号是买家时不显示发货按钮，接口同样拒绝。
+    const buyer = role === "buyer";
+    $("ship-button").classList.toggle("hidden", buyer);
+    $("ship-text-row").classList.toggle("hidden", buyer);
+    if (buyer) renderShipStatus(null, "", "你是买家，不用发货");
+    else renderShipStatus(shipments.find((s) => s.order_id === order));
     renderItemCard(chat);
   } catch (error) { setMessage(error.message, true); }
 }
@@ -1021,7 +1065,11 @@ $("detail-edit").addEventListener("click", () => {
 $("ship-order").addEventListener("input", () => {
   state.ship.edited = true;
   resetShipButton();
-  if (state.current) renderItemCard(state.current);
+  if (state.current) { renderItemCard(state.current); fillShipText(state.current); }
+});
+$("ship-text").addEventListener("input", () => {
+  state.ship.textEdited = true;
+  resetShipButton();
 });
 $("ship-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1035,7 +1083,8 @@ $("ship-form").addEventListener("submit", async (event) => {
     return;
   }
   resetShipButton();
-  try { await api("/api/ship", { account: chat.account_key, cid: chat.cid, order_id: order }); }
+  try { await api("/api/ship", { account: chat.account_key, cid: chat.cid, order_id: order,
+                                 trade_text: $("ship-text").value }); }
   catch (error) { renderShipStatus(null, error.message); return; }
   refreshShipment(chat);
 });
@@ -1210,7 +1259,9 @@ function renderItems() {
   itemPager.page = Math.min(itemPager.page, pages - 1);
   const start = itemPager.page * itemPager.size;
   $("item-notes").replaceChildren(...(notes.length ? notes.slice(start, start + itemPager.size).map((note) => h("tr", {},
-    h("td", {}, note.item_id), h("td", { class: "wrap" }, note.title || "—"), h("td", {}, note.price || "—"),
+    h("td", {}, note.item_id),
+    h("td", { class: "wrap" }, note.title || "—", note.auto_ship ? h("span", { class: "chip auto-ship" }, "自动发货") : null),
+    h("td", {}, note.price || "—"),
     h("td", { class: "wrap item-notes-cell" }, note.notes || "—"),
     h("td", {}, (note.account_key && accountName(note.account_key)) || "—"), h("td", {}, fmtTime(note.updated_at)),
     h("td", { class: "ops" }, h("button", { class: "btn sm", onclick: () => openItem(note) }, "编辑"),
@@ -1250,6 +1301,8 @@ function openItem(note = {}) {
   form.price.value = data.price || "";
   form.account_key.value = data.account_key || "";
   form.notes.value = data.notes || "";
+  form.delivery_text.value = data.delivery_text || "";
+  form.auto_ship.checked = !!data.auto_ship;
   // 闲鱼描述由“同步商品”读取，只读；没有时不显示。
   $("item-desc").value = (existing && existing.description) || "";
   $("item-desc-row").classList.toggle("hidden", !$("item-desc").value);
@@ -1268,7 +1321,8 @@ $("item-form").addEventListener("submit", async (event) => {
   const form = $("item-form");
   try {
     await api("/api/items", { item_id: form.item_id.value.trim(), title: form.title.value,
-                              price: form.price.value, account_key: form.account_key.value, notes: form.notes.value });
+                              price: form.price.value, account_key: form.account_key.value, notes: form.notes.value,
+                              delivery_text: form.delivery_text.value, auto_ship: form.auto_ship.checked });
     $("item-dialog").close();
     refreshItems();
   } catch (error) { $("item-error").textContent = error.message; }

@@ -419,7 +419,7 @@ def test_orders_and_manual_shipment(server, tmp_path):
           VALUES('A1','uid-a',?,'chat','555','card',100,100)""", (order,))
     body = server.get("/api/orders", params={"account": "A1", "cid": "chat"}).json()
     assert [o["order_id"] for o in body["orders"]] == [order] and body["shipments"] == []
-    assert body["items"] == {}
+    assert body["items"] == {} and body["role"] == ""
     pic = "https://img.alicdn.com/bao/a.jpg"
     with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
         db.executemany("INSERT INTO item_pics(item_id,pic_url,title,updated_at) VALUES(?,?,?,1)",
@@ -437,6 +437,42 @@ def test_orders_and_manual_shipment(server, tmp_path):
     bad = server.post("/api/ship", {"account": "A1", "cid": "chat", "order_id": "12a"})
     assert bad.status_code == 400 and "订单号" in bad.json()["error"]
     assert server.post("/api/ship", {"account": "A9", "cid": "chat", "order_id": order}).status_code == 400
+
+
+def test_item_delivery_text_fills_order_and_ships_with_trade_text(server, tmp_path):
+    with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
+        db.execute("""INSERT INTO chat_orders(account_key,account_uid,order_id,cid,item_id,source,first_seen_at,updated_at)
+          VALUES('A1','uid-a','1234567','chat','555','card',100,100)""")
+    saved = server.post("/api/items", {"item_id": "555", "price": "1", "delivery_text": "网盘链接"}).json()["note"]
+    assert saved["delivery_text"] == "网盘链接"
+    items = server.get("/api/orders", params={"account": "A1", "cid": "chat"}).json()["items"]
+    assert items["555"]["delivery_text"] == "网盘链接"
+    shipment = server.post("/api/ship", {"account": "A1", "cid": "chat", "order_id": "1234567",
+                                         "trade_text": "改过的说明"}).json()["shipment"]
+    assert shipment["trade_text"] == "改过的说明"
+
+
+def test_auto_ship_switch_and_item_flag(server):
+    assert server.get("/api/status").json()["accounts"][0]["auto_ship_enabled"] is False
+    assert server.post("/api/auto-ship", {"account": "A1", "enabled": True}).status_code == 200
+    assert server.get("/api/status").json()["accounts"][0]["auto_ship_enabled"] is True
+    assert server.post("/api/auto-ship", {"enabled": False}).status_code == 200
+    assert server.get("/api/status").json()["accounts"][0]["auto_ship_enabled"] is False
+    assert server.post("/api/auto-ship", {"account": "A9", "enabled": True}).status_code == 400
+    bad = server.post("/api/items", {"item_id": "555", "price": "1", "auto_ship": True})
+    assert bad.status_code == 400 and "发货说明" in bad.json()["error"]
+    note = server.post("/api/items", {"item_id": "555", "delivery_text": "链接", "auto_ship": True}).json()["note"]
+    assert note["auto_ship"] == 1
+
+
+def test_buyer_chat_hides_and_rejects_shipment(server, tmp_path):
+    with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
+        db.execute("""INSERT INTO inbox_messages(id,account_key,account_uid,cid,customer_uid,source_message_id,
+          source_time,received_at,customer_name,text,message_type,parse_state)
+          VALUES('m-buy','A1','uid-a','bought','seller','s-buy',100,100,'交易消息','卖家已发货','card','OK')""")
+    assert server.get("/api/orders", params={"account": "A1", "cid": "bought"}).json()["role"] == "buyer"
+    rejected = server.post("/api/ship", {"account": "A1", "cid": "bought", "order_id": "1234567"})
+    assert rejected.status_code == 400 and "你是买家" in rejected.json()["error"]
 
 
 def test_orders_items_carry_price_from_item_notes(server, tmp_path):
@@ -1245,9 +1281,30 @@ def test_delete_account_requires_stopped_bridge_and_purges_chats(server, tmp_pat
     messages = server.get("/api/transcript", params={"account": "A1", "cid": "chat", "customer": "buyer"}).json()
     assert messages["messages"] == []
     bad = server.post("/api/reply", {"account": "A1", "cid": "chat", "customer": "buyer", "text": "好"})
-    assert bad.status_code == 400 and "账号已删除" in bad.json()["error"]
-    assert server.post("/api/accounts/delete", {"account": "A1"}).json()["error"] == "账号已删除"
+    assert bad.status_code == 400 and "账号未初始化" in bad.json()["error"]
+    # 账号行和编号目录都已移除，再删提示不存在。
+    assert not (tmp_path / "accounts" / "A1").exists()
+    assert server.post("/api/accounts/delete", {"account": "A1"}).json()["error"] == "账号不存在"
     assert server.post("/api/accounts/delete", {"account": "A9"}).json()["error"] == "账号不存在"
+
+
+def test_status_marks_accounts_of_selected_windows(server, tmp_path):
+    from goofish_bridge.monitor_selection import save_selection
+
+    seed = Store(tmp_path / "bridge.sqlite")
+    seed.bind_account("A2", "uid-b", "未勾选店", now=100)
+    seed.close()
+    for key, profile in (("A1", "p1"), ("A2", "p2")):
+        (tmp_path / "accounts" / key).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "accounts" / key / "account.json").write_text(json.dumps(
+            {"key": key, "name": key, "expected_uid": "", "data_dir": f"./accounts/{key}",
+             "bitbrowser_profile_id": profile}), encoding="utf-8")
+    save_selection(tmp_path, ["p1"])
+    accounts = {a["account_key"]: a["monitored"] for a in server.get("/api/status").json()["accounts"]}
+    assert accounts == {"A1": True, "A2": False}
+    # 勾选记录损坏时按都未勾选。
+    (tmp_path / "monitored_profiles.json").write_text("坏", encoding="utf-8")
+    assert not any(a["monitored"] for a in server.get("/api/status").json()["accounts"])
 
 
 def test_reconnect_account_requires_running_monitored_account(server, tmp_path):

@@ -503,6 +503,51 @@ def test_new_customer_message_quotes_card_without_refreshing_it(store):
     assert store.claim_outbox() is None
 
 
+def test_card_payload_carries_chat_item_title_and_price(store):
+    store.set_chat_item("A1", "uid-a", "chat", "555", "闲鱼标题", now=100)
+    store.set_chat_item("A1", "uid-a", "chat2", "666", "台灯", now=100)
+    store.save_item_note("666", "", title="资料标题", price="9.90")
+    assert store.ingest(incoming())
+    assert store.ingest(incoming(source="msg2", cid="chat2", buyer="buyer2"))
+    assert store.ingest(incoming(source="msg3", cid="chat3", buyer="buyer3"))
+    cards = [json.loads(store.claim_outbox()["text"]) for _ in range(3)]
+    assert (cards[0]["item_title"], "item_price" in cards[0]) == ("闲鱼标题", False)
+    assert (cards[1]["item_title"], cards[1]["item_price"]) == ("资料标题", "9.90")
+    assert "item_title" not in cards[2] and "item_price" not in cards[2]
+
+
+def test_chat_item_arriving_after_card_refreshes_card(store):
+    store.save_item_note("555", "", title="蓝牙耳机", price="9.90")
+    assert store.ingest(incoming())
+    store.set_chat_item("A1", "uid-a", "chat", "555", "耳机", now=300)
+    first = store.claim_outbox()
+    assert first["kind"] == "CUSTOMER_CARD"
+    payload = json.loads(first["text"])
+    assert (payload["item_title"], payload["item_price"]) == ("蓝牙耳机", "9.90")
+    store.finish_outbox(first["delivery_id"], "SERVER_ACCEPTED", "card-1")
+    assert store.claim_outbox() is None
+    store.set_chat_item("A1", "uid-a", "chat", "555", "耳机", now=301)
+    assert store.claim_outbox() is None
+    store.set_chat_item("A1", "uid-a", "chat", "666", "充电宝", now=302)
+    update = store.claim_outbox()
+    assert (update["kind"], update["target_message_id"]) == ("CUSTOMER_CARD_UPDATE", "card-1")
+    payload = json.loads(update["text"])
+    assert payload["item_title"] == "充电宝" and "item_price" not in payload
+
+
+def test_message_with_new_item_refreshes_sent_card_before_reminder(store):
+    forward(store, incoming(), "card-1")
+    item = incoming(source="next", text="这个呢")
+    item["item_id"] = "777"
+    store.save_item_note("777", "", title="台灯", price="20")
+    assert store.ingest(item)
+    update = store.claim_outbox()
+    assert update["kind"] == "CUSTOMER_CARD_UPDATE"
+    assert json.loads(update["text"])["item_title"] == "台灯"
+    store.finish_outbox(update["delivery_id"], "SERVER_ACCEPTED", "card-1")
+    assert store.claim_outbox()["kind"] == "CUSTOMER_REMINDER"
+
+
 def test_burst_waits_for_first_card_and_does_not_create_duplicate_cards(store):
     store.ingest(incoming())
     first = store.claim_outbox()
@@ -898,6 +943,23 @@ def test_feishu_reply_to_deleted_account_is_ignored(store):
     assert store.receive_card_reply({"message_id": "card-del", "card_message_id": "forward-deleted",
                                      "text": "卡片回复", "event_id": "card-del"}, now=300) is None
     assert store.db.execute("SELECT count(*) FROM reply_tasks").fetchone()[0] == 0
+
+
+def test_status_reply_lists_running_accounts_by_nickname(store):
+    """飞书发“状态”：只列本次运行的账号，显示闲鱼昵称与中文状态；已删除和未运行的账号不出现。"""
+    store.bind_account("A3", "uid-c", "账号三", now=100)
+    store.delete_account("A1", now=250)
+    store.state("A2", "ONLINE")
+    store.claim_outbox()
+    raw = feishu_event()
+    raw["event"]["message"].pop("parent_id")
+    raw["event"]["message"]["content"] = '{"text":"状态"}'
+    binding = dict(app_id="app", tenant_key="tenant", open_id="owner", chat_id="chat")
+    assert route_operator(store, raw, binding, keys=["A2"]) is None
+    text = store.db.execute("SELECT text FROM feishu_outbox WHERE idempotency_key LIKE 'operator:%'").fetchone()[0]
+    assert text.splitlines()[0] == "账号二：在线"
+    assert "账号一" not in text and "账号三" not in text and "A2" not in text
+    assert store.status_text().splitlines()[:2] == ["账号二：在线", "账号三：已停止"]
 
 
 def test_own_sent_reply_echo_is_not_taken_as_app_reply(store):

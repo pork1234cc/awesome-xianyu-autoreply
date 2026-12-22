@@ -105,6 +105,8 @@ def consign_failure(exc, attempted):
         code, _, message = first.partition("::")
         if "ORDER_ALREADY_DELIVERY" in first:
             return "DONE", ""
+        if "BUYER_CONFIRM_INFO" in first:  # 2026-12-19 小刀订单付款后买家未确认信息
+            return "FAILED", "买家还没确认信息，暂时不能发货"
         code = code if re.fullmatch(r"[A-Za-z0-9_.]{1,64}", code) else "未知错误码"
         return "FAILED", f"{code} {message.strip()[:80]}".strip()
     if isinstance(exc, ValueError) and not attempted:
@@ -465,7 +467,7 @@ class Worker:
                 attempted = True
                 with guard.watch():
                     await asyncio.to_thread(call, self.session, CONSIGN_API,
-                                            {"orderId": order_id, "tradeText": "", "picList": [],
+                                            {"orderId": order_id, "tradeText": task.get("trade_text", ""), "picList": [],
                                              "newUnconsign": True})
             state = "DONE"
         except (Exception, asyncio.CancelledError) as exc:

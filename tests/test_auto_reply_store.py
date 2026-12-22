@@ -1,5 +1,7 @@
 """自动回复持久化：会话商品、静默合并、接管暂停、幂等入队、议价计数、上下文与商品缓存。"""
 
+import time
+
 import pytest
 
 from goofish_bridge import store as store_module
@@ -610,6 +612,25 @@ def test_item_notes_crud_and_validation(store):
     assert store.delete_item_note("222") is True and store.delete_item_note("222") is False
 
 
+def test_item_delivery_text_is_saved_kept_by_sync_and_left_out_of_ai_context(store):
+    from goofish_bridge.auto_reply import item_context
+    from goofish_bridge.item_sync import ListedItem
+
+    link = "网盘 https://pan.baidu.com/s/test123 提取码 abcd"
+    saved = store.save_item_note("1", "", price="9.9", delivery_text=f" {link} ", now=10)
+    assert saved["delivery_text"] == link
+    # 只填发货说明也能保存。
+    assert store.save_item_note("2", "", delivery_text="链接")["delivery_text"] == "链接"
+    with pytest.raises(ValueError, match="发货说明不超过 200"):
+        store.save_item_note("3", "x", delivery_text="长" * 201)
+    store.sync_listed_items("A1", [ListedItem("1", "新标题", "8.8")], now=20)
+    store.append_item_note("1", "问：几天到\n答：秒发")
+    assert store.item_note("1")["delivery_text"] == link
+    assert store.item_delivery_texts(["1", "2", "9", ""]) == {"1": link, "2": "链接"}
+    # 发货说明里的链接不能让 AI 在付款前发给买家。
+    assert "pan.baidu.com" not in item_context(store.item_note("1"))
+
+
 def test_sync_listed_items_writes_title_and_price_and_keeps_notes(store):
     from goofish_bridge.item_sync import ListedItem
 
@@ -779,6 +800,73 @@ def test_shipment_lifecycle_rejects_duplicates_and_allows_retry_after_failure(st
         store.finish_shipment(first["id"], "QUEUED")
 
 
+def test_auto_ship_requires_delivery_text_and_account_switch_defaults_off(store):
+    with pytest.raises(ValueError, match="先填写发货说明"):
+        store.save_item_note("555", "", price="1", auto_ship=True)
+    assert store.save_item_note("555", "", price="1", delivery_text="链接", auto_ship=True)["auto_ship"] == 1
+    assert store.auto_ship_enabled("A1") is False
+    store.set_auto_ship_enabled("A1", True)
+    assert store.auto_ship_enabled("A1") and not store.auto_reply_enabled("A1")
+    store.set_auto_ship_enabled("", False)
+    assert store.auto_ship_enabled("A1") is False
+
+
+def paid_chat(store, cid, order, item="555", at=None, text="我已付款，等待你发货"):
+    at = time.time() - 60 if at is None else at
+    card(store, f"pay-{cid}-{at}", text, at, cid=cid)
+    store.record_chat_order("A1", "uid-a", cid, order, item_id=item, now=at)
+
+
+def test_auto_ship_orders_picks_paid_seller_orders_of_auto_items(store):
+    store.save_item_note("555", "", delivery_text="网盘链接", auto_ship=True)
+    store.save_item_note("666", "", delivery_text="说明", auto_ship=False)
+    now = time.time()
+    paid_chat(store, "ok", "1000001")
+    paid_chat(store, "knife", "1000002", text="我已小刀，待刀成\n买家已付款")
+    paid_chat(store, "manual-item", "1000003", item="666")
+    paid_chat(store, "old", "1000004", at=now - 90000)
+    paid_chat(store, "refund", "1000005")
+    card(store, "r1", "[我发起了退款申请]", now - 30, cid="refund", message_type="text_or_summary")
+    paid_chat(store, "app-shipped", "1000006")
+    card(store, "s1", "[你已发货]", now - 30, cid="app-shipped", message_type="text_or_summary")
+    paid_chat(store, "done", "1000007")
+    store.request_shipment("A1", "done", "1000007")
+    paid_chat(store, "no-order", "1000008")
+    store.db.execute("DELETE FROM chat_orders WHERE cid='no-order'")
+    picked = store.auto_ship_orders("A1", now=now)
+    assert sorted((o["cid"], o["order_id"], o["trade_text"]) for o in picked) == [
+        ("knife", "1000002", "网盘链接"), ("ok", "1000001", "网盘链接")]
+    assert {o["customer_uid"] for o in picked} == {"buyer"}
+    # 失败过的订单不再自动发，由本人手动重发。
+    failed = store.request_shipment("A1", "ok", "1000001", source="auto")
+    store.claim_shipment("A1")
+    store.finish_shipment(failed["id"], "FAILED", "x")
+    assert [o["cid"] for o in store.auto_ship_orders("A1", now=now)] == ["knife"]
+
+
+def test_auto_ship_orders_skips_buyer_chats_and_uses_chat_item(store):
+    store.save_item_note("555", "", delivery_text="网盘链接", auto_ship=True)
+    now = time.time()
+    card(store, "b1", "我已修改价格，等待你付款", now - 120, cid="bought")
+    paid_chat(store, "bought", "2000001")
+    card(store, "b2", "卖家已发货", now - 10, cid="bought")
+    assert store.auto_ship_orders("A1", now=now) == []
+    # 订单没带商品 ID 时用会话商品。
+    paid_chat(store, "sold", "2000002", item="")
+    store.set_chat_item("A1", "uid-a", "sold", "555", "商品")
+    assert [o["order_id"] for o in store.auto_ship_orders("A1", now=now)] == ["2000002"]
+
+
+def test_shipment_carries_trade_text_and_retry_replaces_it(store):
+    first = store.request_shipment("A1", "chat", "1234567", trade_text=" 网盘链接 ", now=100)
+    assert first["trade_text"] == "网盘链接"
+    assert store.claim_shipment("A1", now=101)["trade_text"] == "网盘链接"
+    store.finish_shipment(first["id"], "FAILED", "x", now=102)
+    assert store.request_shipment("A1", "chat", "1234567", now=103)["trade_text"] == ""
+    with pytest.raises(ValueError, match="发货说明不超过 200"):
+        store.request_shipment("A1", "chat", "7654321", trade_text="长" * 201)
+
+
 def test_dispatching_shipment_becomes_unknown_after_restart(tmp_path):
     first = Store(tmp_path / "bridge.sqlite")
     first.bind_account("A1", "uid-a", "账号一", now=100)
@@ -900,6 +988,31 @@ def test_list_chats_order_stage_counts_own_dummy_shipment(store):
     card(store, "c2", "超时未付款，系统关闭了订单", 1020)
     assert stages(store)["chat"] == "已关闭"
     assert store.list_chats(account_key="A2") == []
+
+
+def test_buyer_chat_cannot_request_shipment(store):
+    """2026-12-19：买家号会话也带出了订单号，提交后平台回“订单已发货”，界面显示成“已发货”。"""
+    card(store, "c1", "我已修改价格，等待你付款", 1000, cid="bought")
+    card(store, "c2", "[卖家已发货]", 1010, cid="bought", message_type="text_or_summary")
+    assert store.chat_role("A1", "uid-a", "bought") == "buyer"
+    with pytest.raises(ValueError, match="你是买家"):
+        store.request_shipment("A1", "bought", "1234567")
+    assert store.shipments("A1") == []
+    card(store, "c3", "我已付款，等待你发货", 1000, cid="sold")
+    assert store.chat_role("A1", "uid-a", "sold") == "seller"
+    assert store.request_shipment("A1", "sold", "7654321")["state"] == "QUEUED"
+    # 没有订单卡片、只能手填订单号的会话照旧可以提交。
+    assert store.chat_role("A1", "uid-a", "plain") == ""
+    assert store.request_shipment("A1", "plain", "2234567")["state"] == "QUEUED"
+
+
+def test_chat_role_follows_latest_order_card(store):
+    card(store, "c1", "卖家已发货", 1000)
+    card(store, "c2", "[我已拍下，待付款]", 1010, message_type="text_or_summary")
+    assert store.chat_role("A1", "uid-a", "chat") == "seller"
+    card(store, "c3", "我已修改价格，等待你付款", 1020)
+    assert store.chat_role("A1", "uid-a", "chat") == "buyer"
+    assert store.chat_role("A1", "other-uid", "chat") == ""
 
 
 def test_list_chats_names_buyer_and_hides_stage_of_pure_notice_chat(store):

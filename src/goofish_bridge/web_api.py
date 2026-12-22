@@ -130,6 +130,7 @@ class Api:
             ("POST", "/api/chats/read"): self.read_chat,
             ("POST", "/api/reply"): self.reply, ("POST", "/api/pause"): self.pause,
             ("POST", "/api/resume"): self.resume, ("POST", "/api/auto-reply"): self.auto_reply_switch,
+            ("POST", "/api/auto-ship"): self.auto_ship_switch,
             ("POST", "/api/accounts/delete"): self.delete_account,
             ("POST", "/api/accounts/reconnect"): self.reconnect_account,
             ("GET", "/api/rules"): self.rules, ("POST", "/api/rules/keyword"): self.save_keyword,
@@ -198,17 +199,23 @@ class Api:
         except ValueError as exc:
             ai_info = {"enabled": False, "model": "", "max_bargain_rounds": 0, "error": str(exc), "notice": ""}
         accounts = [dict(row) for row in self.store.db.execute(
-            "SELECT account_key,name,state,error,last_activity,avatar_url FROM accounts WHERE deleted_at=0 "
+            "SELECT account_key,name,state,error,last_activity,avatar_url FROM accounts "
             "ORDER BY account_key")]
         unread = self.store.unread_counts(self._since())
+        # 勾选监控窗口对应的账号；勾选记录损坏时按都未勾选，界面提示重新勾选。
+        try:
+            selected = set(monitor_selection.load_selection(self.root))
+        except ValueError:
+            selected = set()
+        monitored = {key for profile, key in monitor_selection.bound_profiles(self.root).items() if profile in selected}
         for account in accounts:
             account["auto_reply_enabled"] = self.store.auto_reply_enabled(account["account_key"])
+            account["auto_ship_enabled"] = self.store.auto_ship_enabled(account["account_key"])
             account["unread"] = unread.get(account["account_key"], 0)
-        # 已删除账号的任务（含删除时取消的回复）不计入发送统计。
+            account["monitored"] = account["account_key"] in monitored
         queue = dict(self.store.db.execute(
-            "SELECT t.state,count(*) FROM reply_tasks t JOIN accounts a ON a.account_key=t.account_key "
-            "WHERE a.deleted_at=0 AND t.state IN ('QUEUED','DISPATCHING','UNKNOWN','FAILED') "
-            "GROUP BY t.state").fetchall())
+            "SELECT state,count(*) FROM reply_tasks WHERE state IN ('QUEUED','DISPATCHING','UNKNOWN','FAILED') "
+            "GROUP BY state").fetchall())
         process = self.bridge_evidence(self.root)
         return {"bridge": {key: process.get(key) for key in ("alive", "heartbeat_fresh", "phase", "feishu_online")}
                 | {"accounts": process.get("accounts", [])},
@@ -285,7 +292,8 @@ class Api:
         """会话里识别到的订单号与该会话的发货记录，供手动“无需物流”发货使用。
 
         items 为订单商品与会话当前商品已记录的主图和标题，供“商品详情”弹窗显示；
-        商品资料里填了价格的另带 price，显示在右侧商品标题后。"""
+        商品资料里填了价格的另带 price，显示在右侧商品标题后；填了发货说明的另带 delivery_text，发货时预填。
+        role 为本账号在会话里的身份，买家时界面不显示发货。"""
         key, cid = query["account"], query["cid"]
         uid = self._uid(key)
         orders = self.store.chat_orders(key, uid, cid)
@@ -293,12 +301,16 @@ class Api:
         items = self.store.item_pics(item_ids)
         for item_id, price in self.store.item_prices(item_ids).items():
             items.setdefault(item_id, {"pic": "", "title": ""})["price"] = price
-        return {"orders": orders, "shipments": self.store.shipments(key, cid), "items": items}
+        for item_id, text in self.store.item_delivery_texts(item_ids).items():
+            items.setdefault(item_id, {"pic": "", "title": ""})["delivery_text"] = text
+        return {"orders": orders, "shipments": self.store.shipments(key, cid), "items": items,
+                "role": self.store.chat_role(key, uid, cid)}
 
     def ship(self, query, body):
         """本人手动提交“无需物流”发货；由消息桥对应账号进程执行，界面轮询结果。"""
         order_id = str(body["order_id"]).strip()
-        return {"shipment": self.store.request_shipment(body["account"], body["cid"], order_id)}
+        return {"shipment": self.store.request_shipment(body["account"], body["cid"], order_id,
+                                                        str(body.get("trade_text") or ""))}
 
     def resume(self, query, body):
         self.store.resume_chat(body["account"], self._uid(body["account"]), body["cid"])
@@ -317,6 +329,11 @@ class Api:
             self.store.feishu_enabled = False
         return {"feishu_disabled": feishu_disabled}
 
+    def auto_ship_switch(self, query, body):
+        """自动发货总开关；account 为空表示全部账号。只对商品资料里开了自动发货的商品生效。"""
+        self.store.set_auto_ship_enabled(body.get("account", ""), _flag(body["enabled"]))
+        return {}
+
     def delete_account(self, query, body):
         """消息桥停止时删除账号；界面已禁用运行中的删除按钮，这里再以单实例锁兜底。"""
         if self.bridge_evidence(self.root).get("alive"):
@@ -328,7 +345,7 @@ class Api:
         process = self.bridge_evidence(self.root)
         if not process.get("alive"):
             raise ValueError("服务未运行，请先启动服务")
-        key = self.store.active_account(body["account"])["account_key"]
+        key = self.store.account(body["account"])["account_key"]
         if key not in {account["key"] for account in process.get("accounts", [])}:
             raise ValueError("账号未在监控中，请在“监控窗口”勾选对应比特窗口后重启服务")
         self.store.request_reconnect(key)
@@ -380,7 +397,9 @@ class Api:
 
     def save_item(self, query, body):
         note = self.store.save_item_note(body["item_id"], body.get("notes", ""), title=body.get("title", ""),
-                                         account_key=body.get("account_key", ""), price=body.get("price", ""))
+                                         account_key=body.get("account_key", ""), price=body.get("price", ""),
+                                         delivery_text=body.get("delivery_text", ""),
+                                         auto_ship=_flag(body.get("auto_ship", False)))
         return {"note": note}
 
     def delete_item(self, query, body):

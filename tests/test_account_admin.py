@@ -1,10 +1,8 @@
-"""删除账号：只在消息桥停止时执行，目录移入回收区并留删除标记，编号不复用，会话等业务数据一并删除。"""
-
-import json
+"""删除账号：只在消息桥停止时执行，目录移入回收区，账号行与会话等业务数据一并删除，编号可复用。"""
 
 import pytest
 
-from goofish_bridge import account_admin, monitor_selection
+from goofish_bridge import account_admin, monitor_selection, ui_prefs
 from goofish_bridge.account import account_lock, instance_lock
 from goofish_bridge.config import TOMBSTONE, AccountPaths, Config, write_account_metadata
 from goofish_bridge.store import Store
@@ -60,7 +58,7 @@ def counts(store, key):
     return result
 
 
-def test_store_delete_marks_account_and_purges_data(store):
+def test_store_delete_removes_account_and_purges_data(store):
     seed_account_data(store, "A1", "uid-a", "1001")
     seed_account_data(store, "A2", "uid-b", "2001")
     store.set_auto_reply_enabled("", True)
@@ -68,31 +66,29 @@ def test_store_delete_marks_account_and_purges_data(store):
     assert all(before.values()) and all(counts(store, "A1").values())
     result = store.delete_account("A1", now=200)
     assert result == {"name": "账号一", "cancelled_replies": 1, "cancelled_shipments": 1}
-    account = store.account("A1")
-    assert account["deleted_at"] == 200 and account["expected_uid"] == "uid-a"
     assert store.active_account_keys() == ["A2"] and store.auto_reply_enabled("A1") is False
-    # 删除账号的会话、发货、决策、飞书投递及专属规则和商品资料全部删除，其他账号不受影响。
+    # 账号行、会话、发货、决策、飞书投递及专属规则和商品资料全部删除，其他账号不受影响。
     assert not any(counts(store, "A1").values()) and counts(store, "A2") == before
     assert store.chat_transcript("A1", "chat", "buyer") == []
     assert [c["account_key"] for c in store.list_chats()] == ["A2"] and store.list_chats("A1") == []
-    for action in (lambda: store.enqueue_local_reply("A1", "chat", "buyer", "好"),
+    for action in (lambda: store.account("A1"),
+                   lambda: store.enqueue_local_reply("A1", "chat", "buyer", "好"),
                    lambda: store.request_shipment("A1", "chat", "7654321"),
                    lambda: store.set_auto_reply_enabled("A1", True),
-                   lambda: store.delete_account("A1"),
-                   lambda: store.bind_account("A1", "uid-a", "账号一")):
-        with pytest.raises(ValueError, match="已删除"):
+                   lambda: store.delete_account("A1")):
+        with pytest.raises(ValueError, match="账号未初始化"):
             action()
-    # 一键开关只作用于未删除的账号；同一闲鱼号可以用新编号重新接入。
-    store.set_auto_reply_enabled("", True)
-    assert store.auto_reply_enabled("A1") is False and store.auto_reply_enabled("A2") is True
+    # 编号可复用给另一个闲鱼号，新账号不带旧数据；同一闲鱼号也可用其他编号重新接入。
+    store.bind_account("A1", "uid-new", "新账号", now=300)
+    assert store.account("A1")["expected_uid"] == "uid-new" and store.list_chats("A1") == []
     store.bind_account("A3", "uid-a", "账号一", now=300)
 
 
-def test_reopen_purges_accounts_deleted_by_old_version(tmp_path, store):
+def test_reopen_removes_accounts_deleted_by_old_version(tmp_path, store):
     seed_account_data(store, "A1", "uid-a", "1001")
     seed_account_data(store, "A2", "uid-b", "2001")
     before = counts(store, "A2")
-    # 旧版删除账号只做标记、保留数据。
+    # 旧版删除账号只把账号行标记为删除，数据保留。
     with store.db:
         store.db.execute("""UPDATE accounts SET deleted_at=200,deleted_uid=expected_uid,expected_uid='deleted:A1'
           WHERE account_key='A1'""")
@@ -100,26 +96,49 @@ def test_reopen_purges_accounts_deleted_by_old_version(tmp_path, store):
     reopened = Store(tmp_path / "bridge.sqlite")
     try:
         assert not any(counts(reopened, "A1").values()) and counts(reopened, "A2") == before
-        assert reopened.account("A1")["deleted_at"] == 200
+        assert reopened.active_account_keys() == ["A2"]
     finally:
         reopened.close()
 
 
-def test_delete_moves_directory_unselects_window_and_retires_key(tmp_path, store):
+def test_delete_moves_directory_unselects_window_and_releases_key(tmp_path, store):
     account_dir(tmp_path, "A1", profile="p1")
     monitor_selection.save_selection(tmp_path, ["p1", "p2"])
+    ui_prefs.save(tmp_path, "syncAccounts", ["A1", "A2"])
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "worker-A1.log").write_text("旧日志", encoding="utf-8")
+    (tmp_path / "logs" / "worker-A10.log").write_text("其他账号", encoding="utf-8")
     result = account_admin.delete_account(tmp_path, store, "A1", now=200)
     moved = tmp_path / result["moved_to"]
     assert result["cancelled_replies"] == 0 and (moved / "cookies.json").exists()
-    tombstone = json.loads(AccountPaths(tmp_path, "A1").file(TOMBSTONE).read_text(encoding="utf-8"))
-    assert tombstone["name"] == "店A1" and tombstone["moved_to"] == result["moved_to"]
+    assert (moved / "worker-A1.log").read_text(encoding="utf-8") == "旧日志"
+    assert (tmp_path / "logs" / "worker-A10.log").exists()
     assert monitor_selection.load_selection(tmp_path) == ["p2"]
-    assert store.account("A1")["deleted_at"] == 200
-    # 删除标记目录不是账号，旧版账号列表也不会把它转存回来。
-    (tmp_path / "config.yaml").write_text(
-        "accounts:\n  - {key: A1, name: x, expected_uid: '', data_dir: ./accounts/A1}\n", encoding="utf-8")
-    assert Config.load(tmp_path / "config.yaml").raw["accounts"] == []
-    assert not AccountPaths(tmp_path, "A1").file("account.json").exists()
+    assert ui_prefs.load(tmp_path)["syncAccounts"] == ["A2"]
+    # 账号行和编号目录都已移除，编号可复用。
+    assert not AccountPaths(tmp_path, "A1").directory.exists()
+    with pytest.raises(ValueError, match="账号未初始化"):
+        store.account("A1")
+
+
+def test_interrupted_delete_is_finished_when_bridge_starts(tmp_path, store, monkeypatch):
+    """目录已移走、业务库没删完时，启动消息桥补删账号并释放编号；仍有账号文件的目录不动。"""
+    account_dir(tmp_path, "A1")
+
+    def busy(key, now=None):
+        raise RuntimeError("库忙")
+
+    monkeypatch.setattr(store, "delete_account", busy)
+    with pytest.raises(RuntimeError):
+        account_admin.delete_account(tmp_path, store, "A1")
+    monkeypatch.undo()
+    assert AccountPaths(tmp_path, "A1").file(TOMBSTONE).exists() and store.account("A1")
+    account_dir(tmp_path, "A2").file(TOMBSTONE).write_text("{}", encoding="utf-8")
+    account_admin.clear_deleted(tmp_path, store)
+    assert not AccountPaths(tmp_path, "A1").directory.exists()
+    with pytest.raises(ValueError, match="账号未初始化"):
+        store.account("A1")
+    assert AccountPaths(tmp_path, "A2").file("account.json").exists() and store.account("A2")
 
 
 def test_delete_refuses_while_bridge_or_login_holds_lock(tmp_path, store):
@@ -134,11 +153,10 @@ def test_delete_refuses_while_bridge_or_login_holds_lock(tmp_path, store):
 def test_delete_disk_only_account_and_resume_after_partial_failure(tmp_path, store, monkeypatch):
     account_dir(tmp_path, "A5")
     assert account_admin.delete_account(tmp_path, store, "A5")["name"] == "店A5"
-    with pytest.raises(ValueError, match="账号已删除"):
-        account_admin.delete_account(tmp_path, store, "A5")
-    with pytest.raises(ValueError, match="账号不存在"):
-        account_admin.delete_account(tmp_path, store, "A9")
-    # 目录已移走但业务库标记失败时，再次删除只补完标记。
+    for key in ("A5", "A9"):
+        with pytest.raises(ValueError, match="账号不存在"):
+            account_admin.delete_account(tmp_path, store, key)
+    # 目录已移走但业务库删除失败时，再次删除只补完。
     account_dir(tmp_path, "A2")
 
     def busy(key, now=None):
@@ -149,15 +167,18 @@ def test_delete_disk_only_account_and_resume_after_partial_failure(tmp_path, sto
         account_admin.delete_account(tmp_path, store, "A2")
     monkeypatch.undo()
     assert account_admin.delete_account(tmp_path, store, "A2")["moved_to"] == ""
-    assert store.account("A2")["deleted_at"] > 0
+    assert store.active_account_keys() == ["A1"] and not AccountPaths(tmp_path, "A2").directory.exists()
 
 
-def test_retired_key_is_not_reused_by_sync(tmp_path, store):
+def test_released_key_is_reused_by_sync(tmp_path, store):
     from goofish_bridge.account_sync import sync_accounts
     from tests.test_account_sync import setup_sync
 
     path, api = setup_sync(tmp_path)
     account_dir(tmp_path, "A1")
+    account_dir(tmp_path, "A3")
     account_admin.delete_account(tmp_path, store, "A1")
+    # 空出的 A1 先用，A3 仍是已有账号目录，新账号跳过它。
     result = sync_accounts(Config.load(path), api)
-    assert [a["key"] for a in result.raw["accounts"]] == ["A2", "A3", "A4", "A5", "A6"]
+    assert sorted(a["key"] for a in result.raw["accounts"] if a.get("bitbrowser_profile_id")) == [
+        "A1", "A2", "A4", "A5", "A6"]

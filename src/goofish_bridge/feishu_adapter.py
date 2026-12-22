@@ -20,7 +20,7 @@ from goofish_bridge.probe_store import ProbeStore
 
 
 def build_customer_card(payload):
-    """构造单客户对话卡片；卡片只展示昵称、正文和发送状态。"""
+    """构造单客户对话卡片；卡片只展示昵称、会话商品标题与价格、正文和发送状态。"""
     lines = []
     entries = payload.get("entries", [])
     visible_entries = entries[-12:] if payload.get("expanded") else entries[-4:]
@@ -29,7 +29,10 @@ def build_customer_card(payload):
         text = entry.get("text", "")
         status = f"（{entry['status']}）" if entry.get("status") else ""
         lines.append(f"**{speaker}**：{text}{status}")
-    content = f"**{payload.get('account_name', '闲鱼账号')}** · {payload.get('customer_name', '客户')}\n\n"
+    content = f"**{payload.get('account_name', '闲鱼账号')}** · {payload.get('customer_name', '客户')}\n"
+    item = " · ".join(filter(None, [payload.get("item_title"),
+                                    f"¥{payload['item_price']}" if payload.get("item_price") else ""]))
+    content += f"商品：{item}\n\n" if item else "\n"
     content += "\n\n".join(lines) or "暂无消息"
     view_button = {"tag": "button", "text": {"tag": "plain_text", "content": "收起" if payload.get("expanded") else "查看更多"},
                    "type": "default", "value": {"op": "collapse" if payload.get("expanded") else "expand"}}

@@ -52,6 +52,7 @@ body { margin: 0; background: var(--canvas); color: var(--text); font-size: 14px
 button, select, input, textarea { font: inherit; color: inherit; }
 .app svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .btn { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--panel); cursor: pointer; white-space: nowrap; }
+a.btn { display: inline-flex; align-items: center; color: inherit; text-decoration: none; }
 .btn:hover { background: var(--hover); }
 .btn:disabled { opacity: .45; cursor: default; background: var(--panel); }
 .btn.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); font-weight: 600; }
@@ -135,7 +136,8 @@ textarea.field { resize: vertical; }
 .state.ok { background: var(--ok-soft); color: var(--ok); } .state.warn { background: var(--warn-soft); color: var(--warn); }
 .state.bad { background: var(--bad-soft); color: var(--bad); } .state.idle { background: var(--chip-bg); color: var(--text-2); }
 .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; white-space: nowrap; }
-.acc-title .switch { margin-left: auto; color: var(--text-2); }
+.head-switches { display: flex; gap: 20px; color: var(--text-2); }
+.chip.auto-ship { margin-left: 6px; background: var(--hot-bg); color: var(--hot-fg); }
 .switch input { appearance: none; -webkit-appearance: none; width: 36px; height: 20px; border-radius: 10px; background: var(--switch-off); position: relative; cursor: pointer; margin: 0; transition: background .15s; flex: none; }
 .switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: left .15s; }
 .switch input:checked { background: var(--brand-mark); }
@@ -386,8 +388,9 @@ textarea.field { resize: vertical; }
 .window-api { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .window-api > label { flex-direction: row; white-space: nowrap; margin-right: 4px; }
 .window-api .field { width: 220px; }
-/* 提示占满输入框与按钮组之间的空间，过长时在本格内换行，不把按钮挤到下一行。 */
-.window-api .msg { flex: 1 1 120px; margin-left: 4px; font-size: 13px; line-height: 1.45; min-width: 0; color: var(--muted); }
+/* 提示放在地址行下方单独一行，空时不占位，按钮组始终跟输入框同一行。 */
+.window-api .msg { order: 1; flex: 1 0 100%; font-size: 13px; line-height: 1.45; color: var(--muted); }
+.window-api .msg:empty { display: none; }
 .window-api .msg.ok { color: var(--ok); } .window-api .msg.bad { color: var(--bad); }
 /* 窗口勾选表单不单独成块，子元素直接按面板的纵向间距排列。 */
 .window-select { display: contents; }

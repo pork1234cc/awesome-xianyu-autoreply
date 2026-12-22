@@ -1,8 +1,9 @@
 """删除账号：只在消息桥停止时执行，比特浏览器里的窗口本身不动。
 
-账号目录整体移到 accounts/_deleted/编号-时间，原位置只留 deleted.json 删除标记：
-程序不再把它当作账号，比特同步分配新编号时会跳过它，login 也拒绝复用。
-同时从监控勾选里移除对应窗口；业务库保留账号行作删除标记，会话、决策、发货记录及该账号的规则和商品资料一并删除。
+账号目录整体移到 accounts/_deleted/编号-时间，原位置先留 deleted.json 删除标记占住编号；
+业务库删除账号行及会话、决策、发货记录、该账号的规则和商品资料后，移除标记目录，编号可复用。
+同时从监控勾选与商品同步勾选里移除，账号日志移入备份目录。中途中断时标记目录留着，
+再次删除或下次启动消息桥（clear_deleted）补完。
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import os
 import time
 from pathlib import Path
 
-from goofish_bridge import monitor_selection
+from goofish_bridge import monitor_selection, ui_prefs
 from goofish_bridge.account import account_lock, instance_lock
 from goofish_bridge.config import TOMBSTONE, AccountPaths
 
@@ -56,6 +57,37 @@ def _retire_directory(root: Path, paths: AccountPaths, database, now) -> tuple[s
     return name, moved_to
 
 
+def _release_key(root: Path, paths: AccountPaths) -> None:
+    """业务库已删除后：账号日志移入备份目录，从商品同步勾选去掉编号，移除删除标记目录，编号可复用。"""
+    try:
+        moved_to = json.loads(paths.file(TOMBSTONE).read_text(encoding="utf-8")).get("moved_to") or ""
+    except (OSError, ValueError):
+        moved_to = ""
+    target = root / moved_to if moved_to else None
+    if target and target.is_dir():
+        for log in (root / "logs").glob(f"worker-{paths.key}.log*"):
+            with contextlib.suppress(OSError):
+                os.replace(log, target / log.name)
+    synced = ui_prefs.load(root).get("syncAccounts")
+    if synced and paths.key in synced:
+        ui_prefs.save(root, "syncAccounts", [k for k in synced if k != paths.key])
+    paths.file(TOMBSTONE).unlink(missing_ok=True)
+    # 只删空目录；目录里另有文件时保留，编号继续占用。
+    with contextlib.suppress(OSError):
+        paths.directory.rmdir()
+
+
+def clear_deleted(root: Path, store) -> None:
+    """补完中断的删除：只剩删除标记的编号目录，先删业务库账号再释放编号；调用方持有单实例锁。"""
+    for marker in (root / "accounts").glob(f"A*/{TOMBSTONE}"):
+        paths = AccountPaths(root, marker.parent.name)
+        if paths.file("account.json").exists():
+            continue
+        with contextlib.suppress(ValueError):
+            store.delete_account(paths.key)
+        _release_key(root, paths)
+
+
 def delete_account(root: Path, store, key: str, now=None) -> dict:
     paths = AccountPaths(root, key)
     now = time.time() if now is None else now
@@ -69,17 +101,15 @@ def delete_account(root: Path, store, key: str, now=None) -> dict:
         except ValueError:
             database = None
         tombstoned = paths.file(TOMBSTONE).exists()
-        if (database and database["deleted_at"]) or (tombstoned and database is None):
-            raise ValueError("账号已删除")
-        metadata = paths.file("account.json")
-        if database is None and not metadata.exists():
+        if database is None and not tombstoned and not paths.file("account.json").exists():
             raise ValueError("账号不存在")
         if tombstoned:
-            # 上次已移走目录但业务库标记未完成，这次只补完标记。
-            name, moved_to = database["name"], ""
+            # 上次已移走目录但没删完，这次只补完。
+            name, moved_to = (database or {}).get("name") or key, ""
         else:
             name, moved_to = _retire_directory(root, paths, database, now)
         result = {"name": name, "moved_to": moved_to, "cancelled_replies": 0, "cancelled_shipments": 0}
         if database:
             result |= store.delete_account(key, now)
+        _release_key(root, paths)
         return result

@@ -20,6 +20,7 @@ from goofish_bridge.supervisor import (
     handle_worker_event,
     pop_due,
     purge_if_due,
+    queue_auto_shipments,
     stagger_starts,
 )
 from tests.test_bridge_store import incoming
@@ -224,6 +225,34 @@ def test_consign_result_event_finishes_only_own_dispatching_shipment(tmp_path):
         store.close()
 
 
+def test_auto_shipments_follow_account_switch_test_customer_and_throttle(tmp_path, monkeypatch):
+    from goofish_bridge import supervisor
+
+    monkeypatch.setattr(supervisor, "_auto_ship_checked", {})
+    store = Store(tmp_path / "bridge.sqlite")
+    try:
+        store.bind_account("A1", "uid-a", "账号一", now=100)
+        store.save_item_note("555", "", delivery_text="网盘链接", auto_ship=True)
+        for cid, buyer, order in (("c1", "buyer-1", "1000001"), ("c2", "buyer-2", "1000002")):
+            store.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id=f"pay-{cid}",
+                              customer_uid=buyer, cid=cid, text="我已付款，等待你发货", source_time=time.time(),
+                              received_at=time.time(), parse_state="OK", message_type="card", item_id="",
+                              customer_name="交易消息"))
+            store.record_chat_order("A1", "uid-a", cid, order, item_id="555")
+        queue_auto_shipments(store, "A1", now=0)
+        assert store.shipments("A1") == []  # 总开关默认关
+        store.set_auto_ship_enabled("A1", True)
+        queue_auto_shipments(store, "A1", now=1)
+        assert store.shipments("A1") == []  # 5 秒内不重复查
+        queue_auto_shipments(store, "A1", test_customer="buyer-2", now=10)
+        shipped = store.shipments("A1")
+        assert [(s["order_id"], s["source"], s["trade_text"]) for s in shipped] == [("1000002", "auto", "网盘链接")]
+        queue_auto_shipments(store, "A1", now=20)
+        assert sorted(s["order_id"] for s in store.shipments("A1")) == ["1000001", "1000002"]
+    finally:
+        store.close()
+
+
 def test_workers_start_one_by_one():
     # 账号进程依次启动，不同时请求比特本地接口。
     schedule = stagger_starts(["A1", "A2", "A3"], 100.0)
@@ -277,7 +306,7 @@ def test_rejected_operator_event_is_committed_with_notice(tmp_path, monkeypatch)
     store = Store(tmp_path / "bridge.sqlite")
     calls = []
 
-    def fake_route(store_, raw, binding, ttl):
+    def fake_route(store_, raw, binding, ttl, keys=None):
         calls.append(raw["n"])
         if raw["n"] == 1:
             raise ValueError("引用目标账号绑定已变更，拒绝发送")

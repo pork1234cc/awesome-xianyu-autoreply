@@ -142,8 +142,10 @@ def sync_accounts_with_details(config: Config, api: BitBrowserClient | None = No
             if len(candidates) == 1:
                 account = candidates[0]
             else:
-                number = max((int(a["key"][1:]) for a in accounts), default=0) + 1
-                while (config.root / "accounts" / f"A{number}").exists():
+                # 用最小的空编号；删除后释放的编号可复用，目录仍在（含删除标记）的跳过。
+                used = {a["key"] for a in accounts}
+                number = 1
+                while f"A{number}" in used or (config.root / "accounts" / f"A{number}").exists():
                     number += 1
                 account = {"key": f"A{number}", "data_dir": f"accounts/A{number}"}
                 accounts.append(account)

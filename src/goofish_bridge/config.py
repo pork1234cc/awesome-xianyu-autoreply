@@ -47,7 +47,7 @@ def data_root(instance: Path) -> Path:
 
 
 _ACCOUNT_DIR = re.compile(r"A[1-9][0-9]*")
-# 删除账号后留在原编号目录的标记（见 account_admin）：该编号不再当作账号，也不再复用。
+# 删除账号过程中占住原编号目录的标记（见 account_admin）：该编号不当作账号，删完即移除，编号可复用。
 TOMBSTONE = "deleted.json"
 
 

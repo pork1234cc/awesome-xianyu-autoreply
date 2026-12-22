@@ -284,6 +284,22 @@ def test_customer_card_hides_routing_identifiers_and_contains_reply_input():
     assert "card_key" not in content
 
 
+@pytest.mark.parametrize("item,expected", [
+    ({"item_title": "蓝牙耳机", "item_price": "9.90"}, "商品：蓝牙耳机 · ¥9.90"),
+    ({"item_title": "蓝牙耳机"}, "商品：蓝牙耳机\n"),
+    ({"item_price": "9.90"}, "商品：¥9.90"),
+    ({}, None),
+])
+def test_customer_card_shows_item_title_and_price(item, expected):
+    content = build_customer_card({"account_name": "账号", "customer_name": "客户", **item,
+                                   "entries": [{"speaker": "客户", "text": "在吗"}]})["elements"][0]["text"]["content"]
+    if expected:
+        assert expected in content
+    else:
+        assert "商品：" not in content
+        assert content.startswith("**账号** · 客户\n\n")
+
+
 def test_customer_card_default_view_uses_latest_four_entries():
     entries = [{"speaker": "客户", "text": f"消息{i}"} for i in range(1, 7)]
     content = json.dumps(build_customer_card({"entries": entries}), ensure_ascii=False)

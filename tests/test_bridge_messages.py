@@ -9,6 +9,7 @@ import pytest
 from goofish_bridge.messages import (
     from_history,
     from_push,
+    order_role,
     order_stage,
     profile_avatar,
     profile_nickname,
@@ -358,6 +359,7 @@ def test_session_activation_without_trusted_order_is_ignored(order_id):
     ("你已确认收货，交易成功", "交易成功"),
     ("超时未付款，系统关闭了订单", "已关闭"),
     ("[你关闭了订单，钱款已原路退返]", "已关闭"),
+    ("[我发起了退款申请]", "退款中"),
     # 未付款的小刀、提醒类和非首行出现的状态文字都不算。
     ("我已小刀，待刀成", ""),
     ("[记得及时发货]", ""),
@@ -368,6 +370,27 @@ def test_session_activation_without_trusted_order_is_ignored(order_id):
 ])
 def test_order_stage_reads_first_line_of_order_cards(text, stage):
     assert order_stage(text) == stage
+
+
+@pytest.mark.parametrize(("text", "role"), [
+    # 2026-12-19 两个自有账号互拍：卖家号收到买家发的卡片，买家号收到卖家改价和“卖家已发货”。
+    ("[我已拍下，待付款]", "seller"),
+    ("我已付款，等待你发货\n请包装好商品，并按我在闲鱼上提供的地址发货\n去发货", "seller"),
+    ("我已小刀，待刀成", "seller"),
+    ("[你已发货]", "seller"),
+    ("[我发起了退款申请]", "seller"),
+    ("未付款，买家关闭订单\n交易履约 · 订单", "seller"),
+    ("[未付款，买家关闭了订单]", "seller"),
+    ("我已修改价格，等待你付款\n请确认价格与协商一致，并在24小时内付款\n去付款", "buyer"),
+    ("卖家已发货", "buyer"),
+    ("你已确认收货，交易成功", "buyer"),
+    ("[你关闭了订单，钱款已原路退返]", ""),
+    ("备注\n你已发货", ""),
+    ("", ""),
+    (None, ""),
+])
+def test_order_role_reads_perspective_of_order_cards(text, role):
+    assert order_role(text) == role
 
 
 def test_order_and_item_id_accept_only_ascii_digits():

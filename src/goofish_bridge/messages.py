@@ -45,7 +45,18 @@ _ORDER_STAGES = (
     ("你已发货", "已发货"), ("卖家已发货", "已发货"),
     ("买家已确认收货，交易成功", "交易成功"), ("你已确认收货，交易成功", "交易成功"),
     ("超时未付款，系统关闭了订单", "已关闭"), ("你关闭了订单", "已关闭"),
+    ("我发起了退款申请", "退款中"),  # 2026-12-19 测试订单实见
 )
+
+
+def _card_lines(text):
+    """卡片正文或方括号摘要的各行；非字符串返回空列表。"""
+    if not isinstance(text, str):
+        return []
+    text = text.strip()
+    if is_notice(text):
+        text = text[1:-1].strip()
+    return [line.strip() for line in text.splitlines()] or [""]
 
 
 def order_stage(text):
@@ -53,19 +64,33 @@ def order_stage(text):
 
     只按首行前缀匹配，调用方须限定为卡片或系统提示，买家手打的“多久发货”等不会进来。
     小刀卡片首行是“我已小刀，待刀成”，付款后第二行为“买家已付款”。"""
-    if not isinstance(text, str):
+    lines = _card_lines(text)
+    if not lines:
         return ""
-    text = text.strip()
-    if is_notice(text):
-        text = text[1:-1].strip()
-    lines = text.splitlines() or [""]
-    first = lines[0].strip()
+    first = lines[0]
     for prefix, stage in _ORDER_STAGES:
         if first.startswith(prefix):
             return stage
-    if first.startswith("我已小刀") and any(line.strip() == "买家已付款" for line in lines[1:]):
+    if first.startswith("我已小刀") and "买家已付款" in lines[1:]:
         return "待发货"
     return ""
+
+
+# 订单卡片首行 → 本账号在该订单里的身份。2026-12-19 两个自有账号互拍实测：买家发的卡片（拍下、付款、小刀、
+# 退款）只推给卖家，平台按各自视角推“你已发货”“卖家已发货”等。
+_ORDER_ROLES = (
+    ("我已拍下", "seller"), ("我已付款，等待你发货", "seller"), ("我已小刀", "seller"),
+    ("你已发货", "seller"), ("买家已确认收货", "seller"), ("我发起了退款申请", "seller"),
+    ("未付款，买家关闭", "seller"),
+    ("我已修改价格", "buyer"), ("卖家已发货", "buyer"), ("你已确认收货", "buyer"),
+)
+
+
+def order_role(text):
+    """从订单卡片正文或方括号摘要判断本账号是卖家（seller）还是买家（buyer），判断不了返回空串。"""
+    lines = _card_lines(text)
+    first = lines[0] if lines else ""
+    return next((role for prefix, role in _ORDER_ROLES if first and first.startswith(prefix)), "")
 
 
 _DISPLAY_ORDER = (

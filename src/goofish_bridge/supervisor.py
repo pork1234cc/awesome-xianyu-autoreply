@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
+from goofish_bridge import account_admin
 from goofish_bridge.account import AccountPaths, bound_uid, instance_lock, validate_uid
 from goofish_bridge.account_worker import worker_main
 from goofish_bridge.ai_client import AiSettings, AiSettingsReloader
@@ -39,6 +40,9 @@ RECONNECT_STOP_SECONDS = 20
 RECOVERABLE_ERRORS = (sqlite3.Error, ValueError, KeyError, TypeError, OSError, queue.Full)
 # Cython 不支持 except 里的星号展开，先合并成常量。
 FINAL_SEND_ERRORS = (TimeoutError, *RECOVERABLE_ERRORS)
+# 主循环每 50 毫秒调度一次，自动发货的查库每账号间隔这么多秒。
+AUTO_SHIP_CHECK_SECONDS = 5
+_auto_ship_checked = {}
 
 log = logging.getLogger("goofish_bridge")
 
@@ -151,8 +155,8 @@ def drain_worker_events(store, events, channels, test_customer=None, limit=100):
                 _ack(channels, item)
 
 
-def drain_local_events(store, local_events, binding, ttl, limit=100):
-    """处理飞书事件；被业务规则拒绝时提示本人并确认，写库失败不确认，由飞书超时重投。"""
+def drain_local_events(store, local_events, binding, ttl, limit=100, keys=None):
+    """处理飞书事件；被业务规则拒绝时提示本人并确认，写库失败不确认，由飞书超时重投。keys 为本次运行的账号。"""
     for _ in range(limit):
         try:
             local = local_events.get_nowait()
@@ -161,9 +165,11 @@ def drain_local_events(store, local_events, binding, ttl, limit=100):
         if local["kind"] == "feishu_error":
             print(f"飞书连接异常：{local['error']}。", flush=True)
             continue
-        route = route_operator if local["kind"] == "operator" else route_card_operator
         try:
-            route(store, local["raw"], binding, ttl=ttl)
+            if local["kind"] == "operator":
+                route_operator(store, local["raw"], binding, ttl=ttl, keys=keys)
+            else:
+                route_card_operator(store, local["raw"], binding, ttl=ttl)
         except sqlite3.Error as exc:
             log.error("飞书回复写库失败，等待飞书重投：%s", exc)
             continue
@@ -239,12 +245,31 @@ def purge_if_due(store):
     return counts
 
 
+def queue_auto_shipments(store, key, test_customer=None, now=None):
+    """账号总开关开着时，把该自动发货的订单排进发货队列；测试模式只发测试客户的订单。"""
+    now = time.monotonic() if now is None else now
+    if now - _auto_ship_checked.get(key, -math.inf) < AUTO_SHIP_CHECK_SECONDS:
+        return
+    _auto_ship_checked[key] = now
+    if not store.auto_ship_enabled(key):
+        return
+    for order in store.auto_ship_orders(key):
+        if test_customer and order["customer_uid"] != test_customer:
+            continue
+        try:
+            store.request_shipment(key, order["cid"], order["order_id"], order["trade_text"], source="auto")
+            log.info("账号 %s 自动发货排队：订单 %s", key, order["order_id"])
+        except ValueError as exc:
+            log.warning("账号 %s 自动发货未排队：订单 %s %s", key, order["order_id"], exc)
+
+
 def dispatch_account(store, key, channel, test_customer=None):
     """账号在线时派发一条发货请求和一条到时的回复；未交给账号进程的任务确定未发出，直接记失败。"""
     account = store.account(key)
     if account["state"] != "ONLINE":
         return
-    # 本人手动提交的“无需物流”发货，每账号同一时间只派发一条。
+    queue_auto_shipments(store, key, test_customer)
+    # “无需物流”发货（本人提交或自动发货），每账号同一时间只派发一条。
     shipment = store.claim_shipment(key)
     if shipment:
         try:
@@ -351,6 +376,9 @@ def _run_locked(config, keys, stop_file, test_customer, duration, evidence=None,
     stop_path = (config.root / stop_file).resolve()
     old_stop_mtime = stop_path.stat().st_mtime if stop_path.exists() else 0
     try:
+        if not test_customer:
+            # 补完上次中断的账号删除，释放编号；测试库不对应正式账号目录，跳过。
+            account_admin.clear_deleted(config.root, store)
         for key in keys:
             paths = AccountPaths(config.root, key)
             uid = bound_uid(paths)
@@ -399,7 +427,7 @@ def _run_locked(config, keys, stop_file, test_customer, duration, evidence=None,
                                     feishu_enabled=runtime is not None)
                 drain_worker_events(store, events, channels, test_customer)
                 if runtime:
-                    drain_local_events(store, local_events, runtime.binding, ttl)
+                    drain_local_events(store, local_events, runtime.binding, ttl, keys=keys)
                 if not online_notice_sent and all(store.account(key)["state"] == "ONLINE" for key in keys):
                     names = "、".join(store.account(key)["name"] for key in keys)
                     store.notice(f"runtime:online:{int(started)}", f"服务已就绪：{names}在线。")
@@ -488,7 +516,7 @@ def _run_locked(config, keys, stop_file, test_customer, duration, evidence=None,
             runtime.close()
         try:
             store.recover()
-            print(store.status_text(), flush=True)
+            print(store.status_text(keys), flush=True)
         finally:
             store.close()
             # 停止请求已处理完，不在数据目录留下残留文件；下次启动按修改时间判断，删不掉也不影响。

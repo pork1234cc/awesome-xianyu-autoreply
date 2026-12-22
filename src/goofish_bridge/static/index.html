@@ -48,7 +48,10 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6l-6 6 6 6M18 6l-6 6 6 6"/></svg></button>
             <h1 id="list-title">全部账号</h1>
             <span id="list-state" class="state idle"></span>
+          </div>
+          <div class="head-switches">
             <label id="list-switch" class="switch"><input type="checkbox" id="list-auto"> <span>自动回复</span></label>
+            <label id="ship-switch" class="switch"><input type="checkbox" id="list-ship"> <span>自动发货</span></label>
           </div>
           <div class="search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>
@@ -91,6 +94,7 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
             <form id="ship-form" class="ship">
               <label class="kv-label">订单号 <input id="ship-order" class="field" inputmode="numeric" maxlength="25" placeholder="自动识别或手动填写"></label>
+              <label id="ship-text-row" class="kv-label">发货说明 <textarea id="ship-text" class="field" rows="3" maxlength="200" placeholder="选填，如网盘链接"></textarea></label>
               <button id="ship-button" type="submit" class="btn primary">无需物流发货</button>
               <span id="ship-status" class="muted"></span>
             </form>
@@ -260,8 +264,9 @@
                 <input id="set-bitbrowser-url" name="bitbrowser_api_url" class="field" maxlength="200" placeholder="http://127.0.0.1:54345" required>
                 <span class="msg" data-hint=""></span>
                 <div class="row-acts">
-                  <button id="bitbrowser-test" type="button" class="btn">测试连接</button>
-                  <button type="submit" class="btn">保存地址</button>
+                  <a class="btn" href="https://www.bitbrowser.cn/?code=27baaf" target="_blank" rel="noopener">下载比特浏览器</a>
+                  <button id="bitbrowser-test" type="button" class="btn">测试</button>
+                  <button type="submit" class="btn">保存</button>
                 </div>
               </form>
               <form id="windows-form" class="window-select" autocomplete="off">
@@ -449,7 +454,7 @@
                   <h3 class="group-title">首次使用</h3>
                   <ol>
                     <li>打开比特浏览器并登录，在要接入的窗口里登录闲鱼账号。</li>
-                    <li>到<b>系统设置 → 监控窗口</b>，点<b>测试连接</b>确认比特地址可用，勾选要接入的窗口，点<b>保存勾选</b>。</li>
+                    <li>到<b>系统设置 → 监控窗口</b>，点<b>测试</b>确认比特地址可用，勾选要接入的窗口，点<b>保存勾选</b>。</li>
                     <li>到<b>系统设置 → AI 模型</b>，选择服务商和模型，填写 API 密钥，点<b>测试</b>确认可用后保存。每家的密钥分开保存，切换服务商后切回来不用重填。不用 AI 可以不填，自动回复只用关键词和默认回复。</li>
                     <li>点左下角的服务状态，在弹出的面板里点<b>启动</b>。账号上线后，左侧头像右下角显示在线。</li>
                     <li>打开自动回复：服务面板里的<b>全部账号自动回复</b>一次开关全部账号；点左侧某个店铺后，会话列表顶部的<b>自动回复</b>只管这个账号。自动回复默认关闭。</li>
@@ -462,7 +467,9 @@
                     <li>会话列表上方可以按买家昵称搜索，按订单状态筛选。</li>
                     <li>输入框里 Enter 发送，Shift+Enter 换行。发图片：点图片按钮、Ctrl+V 粘贴截图，或把图片拖进聊天区，支持 PNG、JPG。</li>
                     <li>聊天记录上点右键可以复制文字、复制图片或另存图片；输入框上点右键可以剪切、复制、粘贴。</li>
-                    <li>右侧显示订单和商品。不用寄快递的订单点<b>无需物流发货</b>；点<b>编辑商品资料</b>补充这个商品的说明。</li>
+                    <li>右侧显示订单和商品。不用寄快递的订单点<b>无需物流发货</b>，<b>发货说明</b>会一起发给买家；点<b>编辑商品资料</b>补充这个商品的说明。</li>
+                    <li>你在会话里是买家时不显示发货按钮。</li>
+                    <li>会话列表上方的<b>自动发货</b>是账号总开关。打开后，买家付款时，商品资料里开了<b>自动发货</b>的商品会自动无需物流发货并带上发货说明；只发 24 小时内付款的订单。发货失败不会自动重试，在订单卡片看原因后手动重发。</li>
                     <li>在闲鱼 App 上回复的内容也会显示在这里。</li>
                   </ul>
                 </section>
@@ -492,6 +499,8 @@
                   <ul>
                     <li>点<b>选择账号</b>勾选账号，再点<b>同步商品</b>，从比特窗口读取在售商品的标题、价格和闲鱼描述。读描述时每个商品要隔几秒，第一次同步较慢，之后只读新商品和有变化的商品。</li>
                     <li>在资料里写清这个商品的规格、成色、配件等，AI 会据此回答买家的商品问题。全店通用的发货、售后等写在<b>知识库</b>。</li>
+                    <li>虚拟商品可以在<b>发货说明</b>里写网盘链接、激活方式等，无需物流发货时自动带出，发货前还能改。发货说明只发给已付款的买家，AI 回复时不会用到。</li>
+                    <li>填了发货说明的商品可以打开<b>自动发货</b>，还要打开会话列表上方的<b>自动发货</b>总开关才生效。实物商品不要开。</li>
                     <li>商品下架或卖出后，已填的资料不会删除。</li>
                   </ul>
                 </section>
@@ -511,7 +520,7 @@
                   <h3 class="group-title">系统设置</h3>
                   <ul>
                     <li><b>闲鱼账号</b>：查看已接入的账号。<b>重新连接</b>只重启这一个账号。删除账号要先停止服务，删除后该账号的会话和记录不能恢复。</li>
-                    <li><b>监控窗口</b>：取消勾选只停止监控，本地数据保留，重新勾选即可恢复。改完点<b>重启生效</b>。</li>
+                    <li><b>监控窗口</b>：取消勾选只停止监控，左侧不再显示该店铺，本地数据保留，重新勾选即可恢复。改完点<b>重启生效</b>。</li>
                     <li><b>消息同步</b>：同步天数决定启动时补拉几天内有新消息的会话；超过保留天数的旧消息会被清理。</li>
                     <li><b>飞书推送</b>：外出时在飞书里收客户消息并回复，先停止服务，点“扫码创建”用飞书扫码建好机器人；机器人会私聊你，回复任意内容即完成绑定，最后启用。飞书和自动回复只能开一个：开启飞书会关闭全部账号的自动回复，开启自动回复也会关闭飞书。</li>
                     <li>带<b>重启生效</b>标记的设置，保存后要重启服务才生效。</li>
@@ -617,9 +626,13 @@
       <label id="item-desc-row" class="hidden">闲鱼描述
         <textarea id="item-desc" class="field" rows="6" readonly></textarea>
       </label>
-      <label>资料（价格和资料至少填一项，最多 2000 字）
+      <label>资料（价格、资料和发货说明至少填一项，最多 2000 字）
         <textarea name="notes" class="field" rows="10" maxlength="2000" placeholder="示例：主要功能……；适用环境……；价格说明（是否可议价、试用规则）……；发货/交付方式……；售后说明……"></textarea>
       </label>
+      <label>发货说明（无需物流发货时发给买家，AI 不会看到，最多 200 字）
+        <textarea name="delivery_text" class="field" rows="3" maxlength="200" placeholder="如：网盘链接 …… 提取码 ……"></textarea>
+      </label>
+      <label class="switch"><input type="checkbox" name="auto_ship"> <span>自动发货（买家付款后自动无需物流发货，实物商品不要开）</span></label>
       <p id="item-error" class="error"></p>
       <div class="actions">
         <button value="cancel" class="btn" formnovalidate>取消</button>

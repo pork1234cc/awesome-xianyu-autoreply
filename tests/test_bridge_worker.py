@@ -656,6 +656,7 @@ async def test_order_card_and_session_activation_report_order_id():
     ("success", "DONE", ""),
     ("already", "DONE", ""),
     ("biz", "FAILED", "FAIL_BIZ_ORDER_STATUS 订单状态不允许发货"),
+    ("unconfirmed", "FAILED", "买家还没确认信息，暂时不能发货"),
     ("risk", "RISK", "触发风控，账号已暂停"),
     ("auth", "FAILED", "登录态失效（AuthRequiredError:FAIL_SYS_SESSION_EXPIRED），恢复后请重试"),
     ("network", "UNKNOWN", "ConnectionError，请到闲鱼核对是否已发货"),
@@ -679,6 +680,8 @@ async def test_worker_consign_outcomes(monkeypatch, mode, expected, error):
             raise errors.GoofishError("x", raw={"ret": ["ORDER_ALREADY_DELIVERY::订单已发货"]})
         if mode == "biz":
             raise errors.GoofishError("x", raw={"ret": ["FAIL_BIZ_ORDER_STATUS::订单状态不允许发货"]})
+        if mode == "unconfirmed":
+            raise errors.GoofishError("x", raw={"ret": ["BUYER_CONFIRM_INFO::买家确认信息后才能发货"]})
         if mode == "risk":
             raise errors.RiskControlError("x", raw={"ret": ["FAIL_SYS_USER_VALIDATE::哎哟喂"]})
         if mode == "auth":
@@ -714,13 +717,13 @@ async def test_worker_consign_outcomes(monkeypatch, mode, expected, error):
     monkeypatch.setattr(account_worker.guard, "trip", lambda *args: None)
     monkeypatch.setattr(account_worker.limiter, "check", limiter_check)
     task = dict(id="ship-1", account_key="A1", account_uid="other" if mode == "wrong-account" else "account",
-                order_id="12a" if mode == "bad-order" else "1234567890123456789")
+                order_id="12a" if mode == "bad-order" else "1234567890123456789", trade_text="网盘链接")
     await worker.consign(task)
     assert reports == [("consign_result", {"shipment_id": "ship-1", "state": expected, "error": error,
                                            "note": "平台显示订单已发货" if mode == "already" else ""}, True)]
     attempted = mode not in {"fuse", "rate", "wrong-account", "bad-order"}
     assert calls == ([("mtop.taobao.idle.logistic.consign.dummy",
-                       {"orderId": "1234567890123456789", "tradeText": "", "picList": [], "newUnconsign": True},
+                       {"orderId": "1234567890123456789", "tradeText": "网盘链接", "picList": [], "newUnconsign": True},
                        {})] if attempted else [])
     assert worker.manual_pause is (mode == "risk")
     assert states == ([("state", {"state": "RISK_PAUSED", "error": "发货接口触发风控"}, False)] if mode == "risk" else [])
