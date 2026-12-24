@@ -31,9 +31,15 @@
 
 - Windows 10/11（含 WebView2）
 - [比特浏览器](https://www.bitbrowser.cn/)，开启 Local API，窗口内已登录闲鱼账号
-- Python 3.11+（推荐 3.12）、[uv](https://docs.astral.sh/uv/) 和 Node.js
+- 仅从源码运行时需要 Python 3.11+（推荐 3.12）、[uv](https://docs.astral.sh/uv/) 和 Node.js
 
 ## 快速开始
+
+### 下载 Windows x64 版
+
+在 [Releases](https://github.com/pork1234cc/awesome-xianyu-autoreply/releases) 的 **Assets** 中下载 `XianyuAutoReply-windows-x64.exe`，放到有写入权限的独立文件夹，双击打开。程序自带 Python 和 Node.js。升级前从托盘选择“停止并退出”，备份同目录下的 `data`，再替换 EXE。
+
+### 从源码运行
 
 ```powershell
 git clone https://github.com/pork1234cc/awesome-xianyu-autoreply.git
@@ -42,10 +48,12 @@ uv sync --locked --extra dev
 .\.venv\Scripts\python.exe -m goofish_bridge desktop
 ```
 
+### 首次设置
+
 1. 在“系统设置 → 监控窗口”勾选要接入的比特窗口并保存，点“启动”。
 2. 按需填写“系统设置 → AI 模型”，在服务面板打开“全部账号自动回复”（默认关闭）。
 
-详细操作见程序内“系统设置 → 使用教程”。运行数据都在项目根的 `data` 文件夹。更多命令（前台运行服务、测试模式、诊断探针）见 [开发指南](docs/development.md#源码运行)。
+详细操作见程序内“系统设置 → 使用教程”。运行数据保存在 EXE 同目录或源码项目根的 `data` 文件夹，包含凭据和聊天记录，请勿上传。更多命令见 [开发指南](docs/development.md#源码运行)。
 
 ## 配置
 
@@ -80,12 +88,14 @@ uv sync --locked --extra dev
 │   │   ├── launcher.py      # 单文件打包时的入口
 │   │   └── static/          # 界面 HTML/CSS/JS
 │   └── goofish_cli/core/    # 上游协议层：签名、Token、mtop、WebSocket、限流与风控
-├── scripts/                 # 服务管理、诊断脚本
+├── scripts/                 # 服务管理、诊断、Windows 打包与自检脚本
 ├── tests/                   # pytest 测试
 └── docs/                    # 架构说明与开发指南
 ```
 
 ## 开发
+
+在 GitHub 的 **Actions → Windows EXE → Run workflow** 可手动打包并下载 EXE。发布 Release 时工作流会自动构建并上传附件。详见[打包与发布](docs/development.md#打包与发布)。
 
 ```powershell
 $env:PYTHONUTF8 = '1'

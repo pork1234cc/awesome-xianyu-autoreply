@@ -43,6 +43,11 @@ dev = [
   "ruff>=0.4",
 ]
 
+[dependency-groups]
+build = [
+  "pyinstaller>=6.10,<7",
+]
+
 [project.urls]
 Homepage = "https://github.com/pork1234cc/awesome-xianyu-autoreply"
 Repository = "https://github.com/pork1234cc/awesome-xianyu-autoreply"

@@ -1,0 +1,50 @@
+name: Windows EXE
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  EXE: XianyuAutoReply-windows-x64.exe
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    # 发布草稿已手工附上同名文件时，保留该附件。
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'XianyuAutoReply-windows-x64.exe')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: 安装锁定的构建依赖
+        run: uv sync --locked --group build
+      - name: 构建并验证单文件程序
+        run: .\.venv\Scripts\python.exe scripts/build_windows.py
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.EXE }}
+          archive: false
+          if-no-files-found: error
+
+  upload-release:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.EXE }}
+      - name: 上传到当前 Release，保留已有同名附件
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$TAG" "$EXE"

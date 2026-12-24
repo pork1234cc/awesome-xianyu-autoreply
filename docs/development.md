@@ -22,6 +22,25 @@ uv sync --locked --extra dev            # 开发与测试
 
 分发包名仍为上游的 `goofish-cli`，不要用 PyPI 上的同名包替代。不要在正式服务运行时改动其虚拟环境。
 
+## 打包与发布
+
+本地和 GitHub Actions 使用同一份 [PyInstaller 配置](../scripts/XianyuAutoReply-windows-x64.spec) 和 [打包脚本](../scripts/build_windows.py)。在 Windows x64 项目根目录运行以下命令。
+
+```powershell
+uv sync --locked --extra dev --group build
+.\.venv\Scripts\python.exe scripts/build_windows.py
+```
+
+打包脚本在 `build` 下的独立目录调用 PyInstaller，随后用生成的程序离线检查版本号、界面资源、内置 Node.js 签名、Playwright 驱动、飞书 SDK 和管理子进程。自检通过后，文件放到 `dist/XianyuAutoReply-windows-x64.exe`。已有同名文件时新文件会加后缀，以脚本最后输出的路径为准。只上传 EXE，避免外发运行数据。
+
+将 [Windows EXE 工作流](../.github/workflows/windows-exe.yml) 随代码推送到默认分支后，可按需选择以下方式。
+
+- **试用构建**　在 GitHub 的 **Actions → Windows EXE → Run workflow** 选择分支，完成后在该次运行的 **Artifacts** 中下载 EXE。手动运行不会发布版本。
+- **正式发布**　先更新 `pyproject.toml` 的版本号并同步 `uv.lock`，再从包含这些改动的提交创建对应标签，在 **Releases → Draft a new release** 中选择标签并点 **Publish release**。工作流按标签对应的代码构建，成功后自动将 EXE 添加到该 Release 的 **Assets**。仅推送标签不会触发构建。
+- **手动上传**　在 Release 草稿中附上本地构建的 EXE，再发布。若附件名为 `XianyuAutoReply-windows-x64.exe`，工作流会跳过自动构建和上传。
+
+自动上传使用仓库自带的 `GITHUB_TOKEN`，只有上传任务申请 `contents: write`。若仓库禁止写入或启用了不可变发布，请在发布草稿前手动附上 EXE。
+
 ## 源码运行
 
 ```powershell
