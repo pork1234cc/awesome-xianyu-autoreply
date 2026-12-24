@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from dotenv import set_key
 
-from goofish_bridge import ai_client, ai_providers
+from goofish_bridge import ai_client, ai_providers, local_cli
 from goofish_bridge.ai_client import BASE_URL_ENV, AiError, AiSettings, ai_base_url
 from goofish_bridge.ai_providers import BY_ID, CUSTOM, CUSTOM_URL_ENV, PROVIDERS, provider_of
 from goofish_bridge.bitbrowser_cookie import BitBrowserClient, BitBrowserError, plain_failure
@@ -47,13 +47,19 @@ AI_TEST_FAILURES = {
 }
 
 
+def local_clis() -> list[dict]:
+    """只查安装，不执行命令、不读登录信息、不返回本机路径。"""
+    return [{"command": command, "name": name, "detected": local_cli.find(command) is not None}
+            for command, name in local_cli.COMMANDS.items()]
+
+
 def _ai_env_names(raw) -> tuple[str, str]:
     ai = raw.get("ai") or {}
     return ai.get("api_key_env", "deepseek_api"), ai.get("model_env", "deepseek_model")
 
 
 def _ai_active(raw) -> dict:
-    """当前生效的接口地址、服务商、密钥、模型名（运行中的服务只读这一套）。"""
+    """最近选用的接口地址、服务商、密钥和模型名，切到 CLI 后仍保留。"""
     key_name, model_name = _ai_env_names(raw)
     url = ai_base_url(raw)
     # 模型名读取顺序与 AiSettings 一致：环境变量优先，其次 ai.model。
@@ -82,6 +88,11 @@ def _slot_updates(slot: dict) -> dict:
 def _resolve_ai(body: dict, active: dict) -> dict:
     """按表单定出服务商、地址、密钥、模型名；密钥、模型名留空时用该服务商已保存的值。"""
     provider = str(body.get("ai_provider") or "")
+    if provider in local_cli.COMMANDS:
+        if not local_cli.find(provider):
+            raise ValueError("未检测到所选 CLI，请检查安装后重新检测")
+        model = local_cli.validate_model(str(body.get("ai_model") or ""))
+        return {"provider": provider, "base_url": "", "key": "", "model": model}
     if provider in BY_ID:
         url = BY_ID[provider].base_url
     elif provider in ("", CUSTOM):
@@ -100,13 +111,21 @@ def _resolve_ai(body: dict, active: dict) -> dict:
 
 
 def _ai_updates(raw, body: dict) -> dict:
+    if body.get("ai_provider") == "off":
+        return {local_cli.CLI_ENV: "off"}
     key_name, model_name = _ai_env_names(raw)
     active = _ai_active(raw)
     chosen = _resolve_ai(body, active)
+    if chosen["provider"] in local_cli.COMMANDS:
+        # 接口参数整套保留，切回时仍能按原地址找到对应密钥。
+        return {ai_providers.model_env(chosen["provider"]): chosen["model"], local_cli.CLI_ENV: chosen["provider"]}
     # 切换服务商前把生效中的一套记到原服务商名下，切回来不用重填。
     updates = _slot_updates(active) if active["provider"] != chosen["provider"] and active["key"] else {}
-    return updates | _slot_updates(chosen) | {BASE_URL_ENV: chosen["base_url"], key_name: chosen["key"],
-                                               model_name: chosen["model"]}
+    updates |= _slot_updates(chosen) | {BASE_URL_ENV: chosen["base_url"], key_name: chosen["key"],
+                                        model_name: chosen["model"]}
+    if os.getenv(local_cli.CLI_ENV):
+        updates[local_cli.CLI_ENV] = ""
+    return updates
 
 
 def mask_secret(value: str) -> str:
@@ -123,6 +142,14 @@ def current_settings(raw) -> dict:
         slot = _ai_slot(pid, active)
         providers.append({"id": pid, "name": name, "models": list(models), "base_url": slot["base_url"],
                           "model": slot["model"], "key_set": bool(slot["key"]), "key_masked": mask_secret(slot["key"])})
+    selected = os.getenv(local_cli.CLI_ENV, "").strip()
+    if selected == "off":
+        active = {"provider": "off", "base_url": "", "key": "", "model": ""}
+    for command, name in local_cli.COMMANDS.items():
+        model = os.getenv(ai_providers.model_env(command), "").strip()
+        providers.append({"id": command, "name": name, "cli": True, "model": model})
+        if selected == command:
+            active = {"provider": command, "base_url": "", "key": "", "model": model}
     return {"bitbrowser_api_url": bitbrowser_api_url(raw), "sync_concurrency": bitbrowser_sync_concurrency(),
             "ai_base_url": active["base_url"], "ai_provider": active["provider"], "ai_providers": providers,
             "ai_api_key_masked": mask_secret(active["key"]), "ai_api_key_set": bool(active["key"]),
@@ -240,8 +267,9 @@ def check_bitbrowser(value, client_factory=BitBrowserClient) -> dict:
 def check_ai(raw, body: dict) -> dict:
     """用表单里的服务商、密钥、模型名发一句最短的请求；失败不抛错，返回通俗原因。"""
     chosen = _resolve_ai(body, _ai_active(raw))
+    cli = chosen["provider"] if chosen["provider"] in local_cli.COMMANDS else ""
     settings = replace(AiSettings.from_config(raw), enabled=True, base_url=chosen["base_url"], api_key=chosen["key"],
-                       model=chosen["model"], timeout=15.0)
+                       model=chosen["model"], cli=cli, timeout=local_cli.TIMEOUT if cli else 15.0)
     try:
         ai_client.ping(settings)
     except AiError as exc:

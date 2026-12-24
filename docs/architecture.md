@@ -90,6 +90,24 @@ HTTP 请求头、WebSocket 握手和 IM 注册共用一个 ClientProfile，Clien
 
 输出去除首尾引号和空白；空回复、超过 `max_reply_chars`、含微信/QQ/电话或七位以上数字时拒绝发送。请求的 `max_tokens` 默认 1024（`ai.max_tokens`，256～8192）：推理模型的思考过程也计入该上限，2026-11-20 真机测试中旧上限 240 曾把议价回复截成“价格”二字；`finish_reason` 为 `length` 时记 TRUNCATED，不发送半句话。错误码为 DISABLED、TIMEOUT、NETWORK、AUTH、QUOTA、RATE_LIMIT、SERVER、BAD_REQUEST、BAD_RESPONSE、TRUNCATED、EMPTY、TOO_LONG、UNSAFE_CONTACT，消息不含密钥或响应原文。2026-11-20 使用虚构买家问题真实调用一次，密钥与模型可用。
 
+### 本机模型 CLI（2026-12-24）
+
+打开“系统设置 → AI 模型”或点“重新检测”时，页面单独请求 `GET /api/settings/local-clis`。接口沿用本地鉴权，在请求线程执行（`STORE_FREE_ROUTES`），返回 `clis` 数组，每项包含名称 `name`、命令 `command` 和布尔值 `detected`。不接收自定义命令和路径，不返回安装路径。
+
+`local_cli.find` 检查 PATH 中的绝对目录和常见安装目录（用户的 `.local/bin`、Codex 独立版和桌面版、Windows npm 与 agy 目录）。只查找 Codex（`codex`）、Claude Code（`claude`）和 Antigravity CLI（`agy`），避免把编辑器入口 `antigravity` 当作模型命令。检测不启动子进程、不检查登录或模型可用性，不写配置。重新检测保留尚未保存的表单内容。
+
+`GET /api/settings` 的 `ai_providers` 包含带 `cli: true` 的本机选项。服务商下拉按检测结果启用选项。手动选择后，`POST /api/settings/test-ai` 只对当前表单发一句测试，`POST /api/settings` 保存后生效。两者都使用 `ai_provider`（codex、claude、agy）与可选的 `ai_model`，忽略密钥和接口地址。两者均重新检查命令是否存在。模型名限 100 个字符，留空表示不传 `--model`。选择“不使用 AI”（`ai_provider=off`）可以停用 AI，无需删除任何保存的配置。
+
+`.env` 的 `AI_LOCAL_CLI` 缺失或为空沿用 API 逻辑，`off` 停用 AI，其余只接受上述三个命令。每个 CLI 的模型名独立存于 `AI_MODEL_CODEX`、`AI_MODEL_CLAUDE`、`AI_MODEL_AGY`。切至本机保留原接口整套参数，CLI 调用不带接口密钥。服务通过 `AiSettingsReloader` 热更新；已开始的请求沿用原设置。
+
+`ai_client.complete` 为测试、自动回复和知识库整理的共同入口。CLI 不提供应用的按需查阅工具，自动回复按已有的整份知识库模式组装消息，仍执行议价上限、正文长度和联系方式检查；知识库整理沿用分批、JSON 校验和人工采纳。**本机 CLI 可能上传聊天、商品资料和知识库到服务商云端，使用登录账号额度，并按工具自身策略保留历史。** CLI 失败时不尝试其他服务商，自动回复按原规则走默认回复，知识库整理提示错误。每进程最多并发两次，测试和回复限 90 秒，整理每批 120 秒。
+
+调用使用独立临时工作目录、环境变量白名单、固定参数和标准输入，错误提示不回显原始输出。只处理最终成功的文字结果。建议使用最新版并先点“测试”验证，旧版本可能缺少以下参数。不支持时不降低权限重试。
+
+- [Codex](https://developers.openai.com/codex/noninteractive/) 使用 `exec --json`、临时会话、只读沙箱，忽略用户配置，关闭命令、插件、应用、搜索等工具。留空模型时使用 CLI 内置默认值，依赖自定义配置的登录方式可能无法使用。
+- [Claude Code](https://code.claude.com/docs/en/cli-reference) 使用 `-p --output-format json`，禁用工具、用户钩子、会话保存与外部 MCP 配置。
+- [Antigravity](https://antigravity.google/docs/cli/headless/) 使用单条 `stream-json` 输入和独立服务，通过[会话权限](https://antigravity.google/docs/permissions/?tab=cli)拒绝命令、文件、URL 和 MCP 操作。
+
 ### 店铺知识库（2026-11-26）
 
 用户要求：用一份本地文档存全店通用的知识（发货、快递、退换、常见问题等），AI 回复时参考；全部账号共用一份；不必每次都带上全文，按需读取。

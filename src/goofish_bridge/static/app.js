@@ -47,7 +47,7 @@ const LABELS = {
             SYSTEM_NOTICE: "闲鱼系统提示", LOOP_GUARD: "同一内容重复过多，已跳过", HUMAN_REPLIED: "已人工回复",
             GLOBAL_PAUSED: "全部暂停", ACCOUNT_PAUSED: "账号暂停", AUTO_REPLY_OFF: "账号未开启自动回复",
             price: "议价", default: "",
-            "命中但不回复": "命中但不回复", AI_DISABLED: "AI 未启用" },
+            "命中但不回复": "命中但不回复", AI_DISABLED: "AI 未启用", AI_CLI: "本机 CLI 调用失败，请在 AI 模型页测试" },
   task: { QUEUED: "排队中", DISPATCHING: "发送中", SERVER_ACCEPTED: "已发送", FAILED: "发送失败",
           UNKNOWN: "结果待确认", EXPIRED: "已过期" },
   shipment: { QUEUED: "等待发货", DISPATCHING: "发货中", DONE: "已发货", FAILED: "发货失败",
@@ -1592,6 +1592,7 @@ document.querySelectorAll("[data-section]").forEach((button) => button.addEventL
   document.querySelectorAll("[data-section]").forEach((b) => b.classList.toggle("on", b === button));
   document.querySelectorAll("[data-panel]").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== section));
   if (section === "guide") showGuide(null);
+  if (section === "ai") refreshLocalClis();
 }));
 
 // 使用教程：每个 section 生成一张卡片；index 为 null 时回到卡片列表。
@@ -1625,7 +1626,20 @@ document.querySelectorAll("form.sp").forEach((form) => footNote(form));
 const RUNTIME_FORMS = ["bitbrowser-form", "ai-form", "sync-form"];
 const RUNTIME_FIELDS = ["bitbrowser_api_url", "sync_concurrency", "history_days", "retention_days"];
 const OTHER_MODEL = "__other";
-const runtime = { settings: null };
+const runtime = { settings: null, clis: null, testing: false };
+
+function renderCliOptions() {
+  const select = $("set-ai-provider");
+  for (const option of select.querySelectorAll("optgroup[data-cli] option")) {
+    const cli = runtime.clis?.find((item) => item.command === option.value);
+    option.disabled = !cli?.detected;
+    option.textContent = option.dataset.name + (cli ? (cli.detected ? "" : "（未检测到）") : "（待检测）");
+  }
+  const missing = select.selectedOptions[0]?.disabled;
+  $("ai-test").disabled = runtime.testing || missing || select.value === "off";
+  $("ai-save").disabled = runtime.testing || missing;
+  $("cli-refresh").disabled = runtime.testing || $("cli-list").getAttribute("aria-busy") === "true";
+}
 
 function renderSettings(settings, forms = RUNTIME_FORMS) {
   runtime.settings = settings;
@@ -1634,7 +1648,11 @@ function renderSettings(settings, forms = RUNTIME_FORMS) {
     for (const name of RUNTIME_FIELDS) if (form.elements[name]) form.elements[name].value = settings[name];
   }
   if (!forms.includes("ai-form")) return;
-  $("set-ai-provider").replaceChildren(...settings.ai_providers.map((p) => h("option", { value: p.id }, p.name)));
+  const options = (providers) => providers.map((p) => h("option", { value: p.id, "data-name": p.name }, p.name));
+  $("set-ai-provider").replaceChildren(
+    h("option", { value: "off" }, "不使用 AI"),
+    h("optgroup", { label: "API 服务商" }, options(settings.ai_providers.filter((p) => !p.cli))),
+    h("optgroup", { label: "本机模型 CLI", "data-cli": true }, options(settings.ai_providers.filter((p) => p.cli))));
   $("set-ai-provider").value = settings.ai_provider;
   renderAiProvider(settings.ai_provider);
 }
@@ -1642,17 +1660,36 @@ function renderSettings(settings, forms = RUNTIME_FORMS) {
 // 切换服务商只换本页显示，模型名和密钥回到该服务商保存过的值，点保存才生效。
 function renderAiProvider(id) {
   const form = $("ai-form"), pick = $("set-ai-model-pick");
-  const p = runtime.settings.ai_providers.find((item) => item.id === id), custom = !p.models.length;
+  const off = id === "off", custom = id === "custom";
+  const p = off ? {} : runtime.settings.ai_providers.find((item) => item.id === id);
+  renderCliOptions();
+  $("ai-test").classList.toggle("hidden", off);
+  $("ai-model-row").classList.toggle("hidden", off);
+  $("ai-cli-row").classList.toggle("hidden", !p.cli);
+  $("ai-key-row").classList.toggle("hidden", off || !!p.cli);
+  form.ai_api_key.disabled = off || !!p.cli;
+  form.ai_api_key.value = "";
+  form.ai_model.placeholder = p.cli ? "留空使用 CLI 默认模型" : "模型名";
   $("ai-url-row").classList.toggle("hidden", !custom);
   form.ai_base_url.disabled = !custom;
-  form.ai_base_url.value = p.base_url;
+  form.ai_base_url.value = p.base_url || "";
+  if (off) {
+    form.ai_model.value = "";
+    return;
+  }
+  if (p.cli) {
+    $("ai-cli-login").textContent = `使用 ${p.name} 的登录状态，无需填写 API 密钥。`;
+    pick.classList.add("hidden");
+    form.ai_model.value = p.model;
+    renderAiModel();
+    return;
+  }
   const model = p.model || p.models[0] || "";
   pick.replaceChildren(...p.models.map((m) => h("option", { value: m }, m)), h("option", { value: OTHER_MODEL }, "其他模型"));
   pick.value = p.models.includes(model) ? model : OTHER_MODEL;
   pick.classList.toggle("hidden", custom);
   form.ai_model.value = model;
   renderAiModel();
-  form.ai_api_key.value = "";
   form.ai_api_key.placeholder = p.key_set ? "留空表示不修改" : "";
   $("settings-key-current").textContent = p.key_set ? `当前：${p.key_masked}` : "当前未设置";
 }
@@ -1673,7 +1710,31 @@ $("set-ai-model-pick").addEventListener("change", () => {
   if (!$("ai-form").ai_model.classList.contains("hidden")) $("ai-form").ai_model.focus();
 });
 
+// 重新检测只更新本机命令列表，保留表单里尚未保存的模型和密钥。
+async function refreshLocalClis() {
+  const button = $("cli-refresh"), list = $("cli-list");
+  if (button.disabled) return;
+  button.disabled = true;
+  list.setAttribute("aria-busy", "true");
+  list.textContent = "正在检测…";
+  try {
+    const { clis } = await api("/api/settings/local-clis");
+    runtime.clis = clis;
+    list.replaceChildren(...clis.map(({ name, command, detected }) =>
+      h("div", { class: "inline" }, name, h("code", { class: "muted" }, command),
+        h("span", { class: detected ? "state ok" : "state idle" }, detected ? "已检测到" : "未检测到"))));
+  } catch {
+    runtime.clis = null;
+    list.replaceChildren(h("span", { class: "bad" }, "检测失败，请重新检测。"));
+  } finally {
+    list.setAttribute("aria-busy", "false");
+    renderCliOptions();
+  }
+}
+$("cli-refresh").addEventListener("click", refreshLocalClis);
+
 async function refreshSettings() {
+  if (!$("ai-form").classList.contains("hidden")) refreshLocalClis();
   try { renderSettings((await api("/api/settings")).settings); }
   catch (error) { RUNTIME_FORMS.forEach((id) => footNote($(id), error.message, "bad")); }
   refreshWindows();
@@ -1861,15 +1922,26 @@ $("bitbrowser-test").addEventListener("click", async () => {
   button.disabled = false;
 });
 $("ai-test").addEventListener("click", async () => {
-  const form = $("ai-form"), button = $("ai-test");
+  const form = $("ai-form");
   if (!form.reportValidity()) return;
-  button.disabled = true;
+  const payload = RUNTIME_BODY["ai-form"](form);
+  runtime.testing = true;
+  renderCliOptions();
+  form.ai_provider.disabled = true;
+  form.ai_model.readOnly = true;
+  $("set-ai-model-pick").disabled = true;
   footNote(form, "正在测试…");
   try {
-    const body = await api("/api/settings/test-ai", RUNTIME_BODY["ai-form"](form));
+    const body = await api("/api/settings/test-ai", payload);
     footNote(form, body.message, body.reachable ? "ok" : "bad");
   } catch (error) { footNote(form, error.message, "bad"); }
-  button.disabled = false;
+  finally {
+    runtime.testing = false;
+    form.ai_provider.disabled = false;
+    form.ai_model.readOnly = false;
+    $("set-ai-model-pick").disabled = false;
+    renderCliOptions();
+  }
 });
 $("knowledge-open").addEventListener("click", async () => {
   try {

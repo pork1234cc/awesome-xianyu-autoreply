@@ -1,4 +1,4 @@
-"""OpenAI 兼容模型（默认 DeepSeek，服务商见 ai_providers）回复生成：同步请求，由主进程线程池调用；只生成正文，不决定账号、客户或会话。"""
+"""兼容接口和本机 CLI 回复生成：由主进程线程池调用，只生成正文，不决定账号、客户或会话。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 import requests
 from dotenv import dotenv_values
 
+from goofish_bridge import ai_providers, local_cli
 from goofish_bridge.ai_providers import adapt
 from goofish_bridge.knowledge import MAX_READ_SECTIONS, Knowledge
 
@@ -99,6 +100,7 @@ class AiSettings:
     max_tokens: int = 1024
     # 开启了 AI 但未填密钥或模型名时自动禁用，这里说明原因供界面和启动日志提示。
     notice: str = ""
+    cli: str = ""
 
     @classmethod
     def from_config(cls, raw: dict, env=None) -> AiSettings:
@@ -110,8 +112,16 @@ class AiSettings:
         api_key = env.get(key_env, "").strip()
         model = (env.get(model_env, "") or str(ai.get("model") or "")).strip()
         enabled, notice = bool(ai.get("enabled", False)), ""
+        cli = env.get(local_cli.CLI_ENV, "").strip()
+        if cli == "off":
+            enabled, cli, api_key, model = False, "", "", ""
+        elif cli:
+            if cli not in local_cli.COMMANDS:
+                raise ValueError("未知的本机模型 CLI")
+            api_key = ""
+            model = local_cli.validate_model(env.get(ai_providers.model_env(cli), ""))
         missing = [label for label, value in (("密钥", api_key), ("模型名", model)) if not value]
-        if enabled and missing:
+        if enabled and not cli and missing:
             # 不阻止消息桥启动：自动回复退回关键词与默认回复，填好后服务经 AiSettingsReloader 自动启用 AI。
             # 两项都没填视为不使用 AI，不提示；只填了一项才提示缺哪项。
             enabled = False
@@ -119,10 +129,11 @@ class AiSettings:
                 notice = f"AI {missing[0]}未填写，已禁用 AI 回复，自动回复只用关键词与默认回复"
         settings = cls(
             enabled=enabled,
-            base_url=ai_base_url(raw, env),
+            cli=cli,
+            base_url="" if cli else ai_base_url(raw, env),
             api_key=api_key,
             model=model,
-            timeout=float(ai.get("timeout_seconds", 30)),
+            timeout=local_cli.TIMEOUT if cli else float(ai.get("timeout_seconds", 30)),
             temperature=float(ai.get("temperature", 0.6)),
             max_bargain_rounds=int(ai.get("max_bargain_rounds", 3)),
             context_messages=int(ai.get("context_messages", 10)),
@@ -134,7 +145,7 @@ class AiSettings:
         )
         if not 256 <= settings.max_tokens <= 8192:
             raise ValueError("ai.max_tokens 必须在 256 到 8192 之间")
-        if not settings.base_url.startswith("https://"):
+        if not cli and not settings.base_url.startswith("https://"):
             raise ValueError("AI 接口地址（ai.base_url 或 AI_BASE_URL）必须使用 https")
         if not 1 <= settings.timeout <= 120:
             raise ValueError("ai.timeout_seconds 必须在 1 到 120 之间")
@@ -150,7 +161,7 @@ class AiSettings:
 class AiSettingsReloader:
     """服务运行中跟上 .env 的 AI 设置：界面保存后下一轮自动回复即用新值，无需重启服务。
 
-    服务只在启动时把 .env 读入环境变量；这里在 .env 修改时间变化时重读接口地址、密钥、模型名三项，
+    服务只在启动时把 .env 读入环境变量；这里在 .env 修改时间变化时重读接口、密钥、CLI 与模型名，
     其余参数仍取内置值。文件中没有的项沿用启动时的值；新值不合法时沿用旧设置并记录原因。"""
 
     def __init__(self, raw: dict, env_path: Path, settings: AiSettings):
@@ -169,10 +180,11 @@ class AiSettingsReloader:
             return self.settings
         self.mtime = mtime
         ai = self.raw.get("ai") or {}
-        names = (BASE_URL_ENV, ai.get("api_key_env", "deepseek_api"), ai.get("model_env", "deepseek_model"))
+        names = (BASE_URL_ENV, ai.get("api_key_env", "deepseek_api"), ai.get("model_env", "deepseek_model"),
+                 local_cli.CLI_ENV, *(ai_providers.model_env(cmd) for cmd in local_cli.COMMANDS))
         try:
             values = dotenv_values(self.env_path, encoding="utf-8") if mtime is not None else {}
-            # 只组装这三项：Windows 下 dict(os.environ) 会把变量名转成大写，按小写名查不到。
+            # 逐项读取：Windows 下 dict(os.environ) 会把变量名转成大写，按小写名查不到。
             env = {name: values[name] if values.get(name) is not None else os.environ.get(name, "")
                    for name in names}
             settings = AiSettings.from_config(self.raw, env)
@@ -241,6 +253,12 @@ def check_output(text, max_chars: int) -> str:
 
 def complete(http, settings: AiSettings, payload: dict) -> dict:
     """调用一次模型，返回 choices[0].message；接口错误、无法解析和被截断都抛 AiError。"""
+    if settings.cli:
+        try:
+            content = local_cli.generate(settings.cli, settings.model, payload["messages"], settings.timeout)
+        except local_cli.CliError as exc:
+            raise AiError("CLI", str(exc)) from exc
+        return {"content": content}
     try:
         response = http.post(f"{settings.base_url}/chat/completions", json=adapt(settings.base_url, payload),
                              timeout=settings.timeout,
@@ -270,7 +288,8 @@ def ping(settings: AiSettings, session: requests.Session | None = None) -> None:
     """设置页测试：发一句最短的请求，推理模型被截断也算连通。"""
     http = session or requests.Session()
     http.trust_env = False
-    payload = {"model": settings.model, "messages": [{"role": "user", "content": "你好"}], "max_tokens": 16,
+    prompt = "仅回复两个汉字：收到" if settings.cli else "你好"
+    payload = {"model": settings.model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 16,
                "stream": False}
     try:
         complete(http, settings, payload)
@@ -325,7 +344,8 @@ def generate_reply(settings: AiSettings, text: str, *, item_summary: str = "", c
     if intent == "price" and bargain_round > settings.max_bargain_rounds:
         return AiReply(settings.bargain_final_reply, intent, bargain_round, "bargain_limit")
     target = (settings.base_url, settings.model)
-    catalog = bool(knowledge and not knowledge.full_load and knowledge.catalog() and target not in _NO_TOOLS)
+    catalog = bool(not settings.cli and knowledge and not knowledge.full_load and knowledge.catalog()
+                   and target not in _NO_TOOLS)
     base = {"model": settings.model, "temperature": settings.temperature, "stream": False,
             "max_tokens": settings.max_tokens}
 

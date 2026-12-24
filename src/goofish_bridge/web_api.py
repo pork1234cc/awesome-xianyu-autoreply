@@ -49,6 +49,7 @@ MAX_DRAIN = 1024 * 1024
 BRIDGE_OPERATIONS = {"start", "stop", "restart"}
 # 不读写数据库、只访问比特浏览器等外部接口的慢请求，直接在请求线程并发执行，不占用数据库线程。
 STORE_FREE_ROUTES = {("POST", "/api/ui/prefs"), ("POST", "/api/settings/test-bitbrowser"),
+                     ("GET", "/api/settings/local-clis"),
                      ("POST", "/api/settings/test-ai"), ("GET", "/api/bitbrowser/profiles"),
                      ("POST", "/api/bitbrowser/selection"), ("GET", "/api/feishu/bind"),
                      ("POST", "/api/feishu/bind/start"), ("POST", "/api/feishu/bind/cancel"),
@@ -149,6 +150,7 @@ class Api:
             ("POST", "/api/ui/prefs"): self.save_ui_pref,
             ("POST", "/api/settings/test-bitbrowser"): self.test_bitbrowser,
             ("POST", "/api/settings/test-ai"): self.test_ai,
+            ("GET", "/api/settings/local-clis"): self.local_clis,
             ("GET", "/api/settings/feishu"): self.feishu_settings,
             ("POST", "/api/settings/feishu"): self.save_feishu_settings,
             ("GET", "/api/feishu/bind"): self.feishu_bind,
@@ -475,6 +477,9 @@ class Api:
 
     def test_ai(self, query, body):
         return local_settings.check_ai(self.config_raw, body)
+
+    def local_clis(self, query, body):
+        return {"clis": local_settings.local_clis()}
 
     def bitbrowser_profiles(self, query, body):
         """默认返回窗口列表缓存；refresh=1（点“刷新列表”）才访问比特。"""

@@ -36,7 +36,7 @@ DEFAULTS = {
         "manual_pause_minutes": 30,
     },
     "ai": {
-        # 开启；.env 未填密钥或模型名时自动禁用 AI，自动回复只用关键词与默认回复。
+        # 选本机 CLI 时复用本机登录。接口模式未填密钥或模型名时只用关键词与默认回复。
         "enabled": True,
         # .env 的 AI_BASE_URL（界面设置页写入）优先于这里。
         "base_url": "https://api.deepseek.com",

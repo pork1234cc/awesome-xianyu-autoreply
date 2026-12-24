@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-24
+
+### 新增
+
+- **本机模型 CLI**：打开“系统设置 → AI 模型”自动查找 Codex、Claude Code 和 Antigravity，可重新检测、手动选用和测试。保存后自动回复和知识库整理使用所选 CLI，无需再填密钥。可切回原 API 服务商或选择“不使用 AI”。测试和使用 CLI 可能发送内容到云端并消耗额度。
+
+## [1.0.0] Windows 首次发布 - 2026-12-24
+
 ### 新增
 
 - **Windows x64 单文件打包**：支持本地构建和 GitHub Actions 手动打包，发布 Release 时自动构建、自检并上传 EXE。程序内含 Python 与 Node.js。

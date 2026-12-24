@@ -308,7 +308,7 @@
                   <label class="lab" for="set-ai-url">接口地址</label>
                   <div class="ctl"><input id="set-ai-url" name="ai_base_url" class="field" maxlength="200" placeholder="https://api.example.com/v1" required></div>
                 </div>
-                <div class="frow">
+                <div id="ai-model-row" class="frow">
                   <label class="lab" for="set-ai-model-pick">模型</label>
                   <div class="ctl">
                     <div class="inline">
@@ -317,7 +317,14 @@
                     </div>
                   </div>
                 </div>
-                <div class="frow">
+                <div id="ai-cli-row" class="frow hidden">
+                  <span class="lab">本机登录</span>
+                  <div class="ctl">
+                    <span id="ai-cli-login"></span>
+                    <span class="muted">测试会发一条短消息。保存后，自动回复和知识库整理会将聊天、商品资料和知识库交给该 CLI，可能上传到云端并消耗额度。</span>
+                  </div>
+                </div>
+                <div id="ai-key-row" class="frow">
                   <label class="lab" for="set-ai-key">API 密钥</label>
                   <div class="ctl">
                     <div class="inline">
@@ -331,9 +338,20 @@
               <div class="sp-foot">
                 <span class="msg" data-hint=""></span>
                 <button id="ai-test" type="button" class="btn">测试</button>
-                <button type="submit" class="btn primary">保存</button>
+                <button id="ai-save" type="submit" class="btn primary">保存</button>
               </div>
             </form>
+
+            <section class="panel sp local-clis hidden" data-panel="ai" aria-labelledby="cli-title">
+              <div class="sp-body">
+                <div class="inline">
+                  <h3 id="cli-title" class="group-title">本机模型 CLI</h3>
+                  <button id="cli-refresh" type="button" class="btn sm">重新检测</button>
+                </div>
+                <div id="cli-list" role="status" aria-live="polite"></div>
+                <div class="muted">检测只检查命令是否存在。请在上方“服务商”中选用，点击“测试”验证登录和模型。</div>
+              </div>
+            </section>
 
             <form id="sync-form" class="panel sp hidden" data-panel="sync" autocomplete="off">
               <div class="sp-body">
@@ -455,7 +473,8 @@
                   <ol>
                     <li>打开比特浏览器并登录，在要接入的窗口里登录闲鱼账号。</li>
                     <li>到<b>系统设置 → 监控窗口</b>，点<b>测试</b>确认比特地址可用，勾选要接入的窗口，点<b>保存勾选</b>。</li>
-                    <li>到<b>系统设置 → AI 模型</b>，选择服务商和模型，填写 API 密钥，点<b>测试</b>确认可用后保存。每家的密钥分开保存，切换服务商后切回来不用重填。不用 AI 可以不填，自动回复只用关键词和默认回复。</li>
+                    <li>到<b>系统设置 → AI 模型</b>，使用 API 时选择服务商和模型，填写 API 密钥，点<b>测试</b>确认可用后保存。每家的密钥分开保存，切换服务商后切回来不用重填。选<b>不使用 AI</b>并保存，自动回复只用关键词和默认回复。</li>
+                    <li>已在本机登录 Codex、Claude Code 或 Antigravity（agy）时，可在<b>服务商</b>中选用对应 CLI，无需再填 API 密钥。模型留空使用默认值，点<b>测试</b>确认可用，再点<b>保存</b>。自动回复和知识库整理会使用该 CLI，可能将资料发送到云端并消耗额度。安装后点<b>重新检测</b>，若修改了 PATH 请重新打开程序。</li>
                     <li>点左下角的服务状态，在弹出的面板里点<b>启动</b>。账号上线后，左侧头像右下角显示在线。</li>
                     <li>打开自动回复：服务面板里的<b>全部账号自动回复</b>一次开关全部账号；点左侧某个店铺后，会话列表顶部的<b>自动回复</b>只管这个账号。自动回复默认关闭。</li>
                   </ol>

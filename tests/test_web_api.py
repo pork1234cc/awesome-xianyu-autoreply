@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import html
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -557,11 +558,67 @@ VALID_SETTINGS = {"bitbrowser_api_url": "http://192.168.1.8:54346"}
 @pytest.fixture
 def ai_env(monkeypatch):
     # 保存 AI 设置会改写本进程环境变量，先登记以便测试结束后恢复。
-    names = ["BITBROWSER_API_URL", "AI_BASE_URL", ai_providers.CUSTOM_URL_ENV]
+    names = ["BITBROWSER_API_URL", "AI_BASE_URL", ai_providers.CUSTOM_URL_ENV, "AI_LOCAL_CLI", "AI_MODEL_CODEX"]
     for pid in [*ai_providers.BY_ID, ai_providers.CUSTOM]:
         names += [ai_providers.key_env(pid), ai_providers.model_env(pid)]
     for name in names:
         monkeypatch.setenv(name, "")
+
+
+def test_local_cli_detection_is_read_only_and_refreshes(server, tmp_path, monkeypatch):
+    folder = tmp_path / "模拟安装 目录"
+    folder.mkdir()
+    monkeypatch.setenv("PATH", str(folder))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", str(tmp_path))
+    endpoint = "/api/settings/local-clis"
+    assert server.get(endpoint, token="wrong").status_code == 401
+    # 编辑器启动器不是 Antigravity 模型命令行。
+    (folder / ("antigravity.cmd" if os.name == "nt" else "antigravity")).touch(mode=0o755)
+    first = server.get(endpoint).json()["clis"]
+    assert [item["command"] for item in first] == ["codex", "claude", "agy"]
+    assert not any(item["detected"] for item in first)
+
+    (folder / ("codex.cmd" if os.name == "nt" else "codex")).touch(mode=0o755)
+    local = tmp_path / ".local/bin"
+    local.mkdir(parents=True)
+    (local / ("claude.exe" if os.name == "nt" else "claude")).touch(mode=0o755)
+    (folder / ("agy.exe" if os.name == "nt" else "agy")).touch(mode=0o755)
+    result = server.get(endpoint).json()["clis"]
+    assert [item["name"] for item in result] == ["Codex", "Claude Code", "Antigravity"]
+    assert all(item["detected"] for item in result)
+    assert all(set(item) == {"name", "command", "detected"} for item in result)
+    assert not (tmp_path / ".env").exists()
+
+
+def test_local_cli_test_save_and_switch_back(server, tmp_path, ai_env, monkeypatch):
+    from goofish_bridge import local_cli
+
+    sent = []
+    monkeypatch.setattr(local_cli, "find", lambda command: tmp_path / "codex.exe")
+    monkeypatch.setattr(ai_client, "ping", sent.append)
+    form = {"ai_provider": "codex", "ai_model": "gpt-test", "ai_api_key": "ignored"}
+    assert server.post("/api/settings/test-ai", form).json()["reachable"]
+    assert sent[-1].cli == "codex" and not sent[-1].api_key and sent[-1].model == "gpt-test"
+    assert not (tmp_path / ".env").exists()
+    saved = server.post("/api/settings", {**VALID_SETTINGS, **form}).json()["settings"]
+    assert saved["ai_provider"] == "codex" and saved["ai_model"] == "gpt-test"
+    assert not saved["ai_api_key_set"] and not saved["ai_api_key_masked"]
+    assert "ignored" not in (tmp_path / ".env").read_text(encoding="utf-8")
+    assert server.get("/api/status").json()["ai"]["enabled"]
+    assert server.post("/api/settings/test-ai", {"ai_provider": "deepseek"}).json()["reachable"]
+    assert not sent[-1].cli and sent[-1].api_key
+    monkeypatch.setattr(local_cli, "find", lambda command: None)
+    assert server.post("/api/settings", {**VALID_SETTINGS, **form}).status_code == 400
+    assert server.get("/api/settings").json()["settings"]["ai_provider"] == "codex"
+    saved = server.post("/api/settings", {**VALID_SETTINGS, "ai_provider": "deepseek",
+                                         "ai_model": "", "ai_api_key": ""}).json()["settings"]
+    assert saved["ai_provider"] == "deepseek" and saved["ai_model"] == "deepseek-chat"
+    assert saved["ai_api_key_set"] and os.environ["AI_LOCAL_CLI"] == ""
+    saved = server.post("/api/settings", {**VALID_SETTINGS, "ai_provider": "off"}).json()["settings"]
+    assert saved["ai_provider"] == "off" and not server.get("/api/status").json()["ai"]["enabled"]
+    assert saved["ai_providers"][0]["key_set"]
 
 
 def test_settings_masks_key_and_writes_env_lines(server, tmp_path, monkeypatch, ai_env):
@@ -578,8 +635,8 @@ def test_settings_masks_key_and_writes_env_lines(server, tmp_path, monkeypatch, 
     assert providers[0] == {"id": "deepseek", "name": "DeepSeek", "models": list(deepseek.models),
                             "base_url": "https://api.deepseek.com", "model": "deepseek-chat",
                             "key_set": True, "key_masked": "****"}
-    assert [p["id"] for p in providers] == [*ai_providers.BY_ID, "custom"]
-    assert providers[-1] == {"id": "custom", "name": "自定义", "models": [], "base_url": "", "model": "",
+    assert [p["id"] for p in providers] == [*ai_providers.BY_ID, "custom", "codex", "claude", "agy"]
+    assert providers[-4] == {"id": "custom", "name": "自定义", "models": [], "base_url": "", "model": "",
                              "key_set": False, "key_masked": ""}
     # 不提交 AI 项时只改比特地址。
     saved = server.post("/api/settings", {"bitbrowser_api_url": " http://192.168.1.8:54346/ "}).json()["settings"]
@@ -632,7 +689,7 @@ def test_switching_ai_provider_keeps_each_providers_key_and_model(server, tmp_pa
                                           "ai_model": "my-model"}).json()["settings"]
     assert (saved["ai_provider"], saved["ai_base_url"]) == ("custom", "https://api.example.com/v1")
     saved = server.post("/api/settings", {**VALID_SETTINGS, "ai_provider": other.id}).json()["settings"]
-    custom = saved["ai_providers"][-1]
+    custom = next(p for p in saved["ai_providers"] if p["id"] == "custom")
     assert (custom["base_url"], custom["model"], custom["key_masked"]) == ("https://api.example.com/v1", "my-model",
                                                                           "****")
     saved = server.post("/api/settings", {**VALID_SETTINGS, "ai_provider": "custom",

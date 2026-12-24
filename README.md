@@ -20,7 +20,7 @@
 
 - **多账号接入**：在设置页勾选比特浏览器窗口即建立账号，按闲鱼 UID 去重；登录态失效时用记忆登录“快速进入”自动续登。
 - **自动回复**：关键词（商品 > 账号 > 全局）→ AI → 默认回复；连发只回最新一条，议价由 AI 应对 3 轮后固定回复，防循环与频率兜底。
-- **AI 回复**：内置 DeepSeek、通义千问、豆包、Kimi、智谱 GLM、硅基流动、MiniMax，也可自定义 OpenAI 兼容接口，参考商品资料与店铺知识库；知识库“整理”从聊天中提取待补充的问答。
+- **AI 回复**：可选用本机已登录的 Codex、Claude Code 或 Antigravity CLI，也支持 DeepSeek、通义千问、豆包、Kimi、智谱 GLM、硅基流动、MiniMax 和自定义 OpenAI 兼容接口。回复时参考商品资料与店铺知识库，知识库“整理”从聊天中提取待补充的问答。
 - **人工优先**：本人在闲鱼 App 或界面回复过的会话，买家新消息先等 30 秒，无人回复再自动接手。
 - **桌面工作台**：账号栏 + 会话列表 + 聊天 + 订单栏，支持图片收发、头像、待回复标记、深浅色主题。
 - **商品与订单**：同步在售商品的标题、价格和描述；识别订单号，手动“无需物流”发货。
@@ -37,7 +37,9 @@
 
 ### 下载 Windows x64 版
 
-在 [Releases](https://github.com/pork1234cc/awesome-xianyu-autoreply/releases) 的 **Assets** 中下载 `XianyuAutoReply-windows-x64.exe`，放到有写入权限的独立文件夹，双击打开。程序自带 Python 和 Node.js。升级前从托盘选择“停止并退出”，备份同目录下的 `data`，再替换 EXE。
+在 [最新版本](https://github.com/pork1234cc/awesome-xianyu-autoreply/releases/latest) 的 **Assets** 中下载 `XianyuAutoReply-windows-x64.exe`，放到有写入权限的独立文件夹，双击打开。程序自带 Python 和 Node.js。升级前从托盘选择“停止并退出”，备份同目录下的 `data`，再替换 EXE。
+
+选用本机 CLI 时，先单独安装并登录对应工具。在“系统设置 → AI 模型”中选择已检测到的 CLI，模型名可留空。点击“测试”确认可用后保存。检测不会调用模型，测试和使用会消耗相应账号额度。自动回复和知识库整理可能通过 CLI 将聊天、商品资料和知识库发送到云端。
 
 ### 从源码运行
 
@@ -62,7 +64,7 @@ uv sync --locked --extra dev
 | 设置页 | 内容 |
 | --- | --- |
 | 监控窗口 | 比特 Local API 地址、要接入的窗口 |
-| AI 模型 | 服务商、模型、API 密钥（不填则只用关键词和默认回复） |
+| AI 模型 | 选择 API 服务商，或选用本机已登录的 Codex、Claude Code、Antigravity CLI。选“不使用 AI”时只用关键词和默认回复 |
 | 消息同步 | 历史同步天数、消息保留天数、同步并发数 |
 | 飞书推送 | 应用凭证、绑定本人、启用推送 |
 
