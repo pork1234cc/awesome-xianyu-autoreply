@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 from goofish_bridge import (
     __version__,
     account_admin,
+    item_images,
     item_sync,
     kb_harvest,
     knowledge,
@@ -125,6 +127,7 @@ class Api:
         self.feishu_registrar = FeishuRegistrar(root, config_raw, on_created=self.feishu_binder.begin)
         # store_runner(call) 把读写数据库的处理交给 Store 所在线程；为空时在当前线程直接执行。
         self.store_runner = store_runner
+        self.item_sync_lock = threading.Lock()
         self.routes = {
             ("GET", "/api/status"): self.status, ("POST", "/api/bridge"): self.bridge,
             ("GET", "/api/chats"): self.chats, ("GET", "/api/transcript"): self.transcript,
@@ -415,13 +418,23 @@ class Api:
 
         读描述中途停止不算同步失败：商品列表照常入库，原因随结果返回。"""
         key = str(body["account_key"])
-        known = self._run(self.store.item_sync_state)
-        try:
-            result = item_sync.sync_account_items(self.root, self.config_raw, key, known)
-        except BitBrowserError as exc:
-            raise ValueError(f"同步商品失败：{exc}") from exc
-        saved = self._run(lambda: self.store.sync_listed_items(key, result.items, descriptions=result.descriptions))
-        return saved | {"description_left": result.description_left, "description_error": result.description_error}
+        # 多个界面请求也串行处理，防止同一商品的文件与来源记录被交叉更新。
+        with self.item_sync_lock:
+            known = self._run(self.store.item_sync_state)
+            try:
+                result = item_sync.sync_account_items(self.root, self.config_raw, key, known)
+            except BitBrowserError as exc:
+                raise ValueError(f"同步商品失败：{exc}") from exc
+            sources = self._run(self.store.item_image_sources)
+            items = [replace(i, pic_url=sources[i.item_id][0]) if not i.pic_url and i.item_id in sources else i
+                     for i in result.items]
+            cached = {key_id: urls[1] for key_id, urls in sources.items()}
+            versions, failed = item_images.sync(self.root, items, cached)
+            saved = self._run(lambda: self.store.sync_listed_items(
+                key, items, descriptions=result.descriptions, image_versions=versions))
+            return saved | {"description_left": result.description_left, "description_error": result.description_error,
+                            "images_saved": len(versions), "images_failed": failed,
+                            "images_missing": sum(not item.pic_url for item in items)}
 
     def settings(self, query, body):
         return {"settings": local_settings.current_settings(self.config_raw)
@@ -587,7 +600,7 @@ def make_handler(api: Api, token: str):
             parts = urlsplit(self.path)
             if method == "GET" and parts.path in STATIC_FILES:
                 name, content_type = STATIC_FILES[parts.path]
-                # 图片只放行阿里图片 CDN（与 messages._image_url、_item_pic_url 校验一致），用于聊天记录客户图片与商品主图。
+                # 图片只放行阿里图片 CDN（与 messages._image_url、item_pic_url 校验一致），用于聊天记录客户图片与商品主图。
                 # blob: 用于本地待发图片预览与已发图片缩略图（经令牌请求后在页面内生成）。
                 csp = {"Content-Security-Policy": "default-src 'self'; img-src 'self' blob: https://*.alicdn.com; "
                                                    "frame-ancestors 'none'"}
@@ -604,6 +617,12 @@ def make_handler(api: Api, token: str):
             if not secrets.compare_digest(self.headers.get("X-Token", ""), token):
                 return self._json(401, {"ok": False, "error": "令牌无效"})
             query = {key: values[-1] for key, values in parse_qs(parts.query).items()}
+            if method == "GET" and parts.path == "/api/item-image":
+                try:
+                    data = item_images.read(api.root, query["item_id"])
+                except (ValueError, KeyError, OSError):
+                    return self._json(404, {"ok": False, "error": "本地商品主图不可用"})
+                return self._send(200, data, "image/webp")
             if method == "GET" and parts.path == "/api/outgoing-image":
                 try:
                     data, content_type = api.outgoing_image(query)

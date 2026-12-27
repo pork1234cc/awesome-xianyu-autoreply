@@ -241,7 +241,7 @@ class Store:
           PRIMARY KEY(account_key,account_uid,order_id)
         );
         CREATE INDEX IF NOT EXISTS chat_orders_chat ON chat_orders(account_key,account_uid,cid,updated_at);
-        -- 会话激活事件带来的商品主图与标题，按商品记录，供会话页“商品详情”弹窗显示；不调用任何商品接口。
+        -- 按商品记录聊天主图、标题和同步主图。同步字段在下方统一追加，兼容旧库。
         CREATE TABLE IF NOT EXISTS item_pics (
           item_id TEXT PRIMARY KEY, pic_url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
           updated_at REAL NOT NULL
@@ -265,8 +265,13 @@ class Store:
         log_columns = {row[1] for row in self.db.execute("PRAGMA table_info(auto_reply_log)")}
         app_reply_columns = {row[1] for row in self.db.execute("PRAGMA table_info(app_replies)")}
         item_columns = {row[1] for row in self.db.execute("PRAGMA table_info(item_notes)")}
+        pic_columns = {row[1] for row in self.db.execute("PRAGMA table_info(item_pics)")}
         shipment_columns = {row[1] for row in self.db.execute("PRAGMA table_info(shipments)")}
         with self.db:
+            # 商品同步地址和实际写入缓存的地址分开保存，下载失败仍可使用旧图并在下次重试。
+            for column in ("sync_pic", "cached_url", "cache_version"):
+                if column not in pic_columns:
+                    self.db.execute(f"ALTER TABLE item_pics ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             if "checkpoint" not in columns:
                 self.db.execute("ALTER TABLE sync_state ADD COLUMN checkpoint REAL NOT NULL DEFAULT 0")
             if "target_message_id" not in outbox_columns:
@@ -1223,9 +1228,15 @@ class Store:
         ids = sorted({i for i in item_ids if isinstance(i, str) and i})[:50]
         if not ids:
             return {}
-        rows = self.db.execute(f"SELECT item_id,pic_url,title FROM item_pics WHERE item_id IN ({','.join('?' * len(ids))})",
-                               ids).fetchall()
-        return {r[0]: {"pic": r[1], "title": r[2]} for r in rows}
+        rows = self.db.execute(f"""SELECT item_id,pic_url,title,sync_pic,cache_version FROM item_pics
+          WHERE item_id IN ({','.join('?' * len(ids))})""", ids)
+        return {r["item_id"]: {"pic": r["pic_url"], "title": r["title"]} |
+                {k: r[k] for k in ("sync_pic", "cache_version") if r[k]} for r in rows}
+
+    def item_image_sources(self):
+        """同步地址和上次成功下载的地址，按商品 ID 批量读取。"""
+        rows = self.db.execute("SELECT item_id,sync_pic,cached_url FROM item_pics WHERE sync_pic<>''")
+        return {row[0]: (row[1], row[2]) for row in rows}
 
     def set_account_avatar(self, key, uid, url, nickname="", now=None):
         """记录本店头像与闲鱼昵称及查询时间；只更新 UID 一致且未删除的账号，非 https 或超长地址记为空。
@@ -1931,7 +1942,7 @@ class Store:
             deleted("shipments", self.db.execute("""DELETE FROM shipments
               WHERE cid='' AND requested_at<? AND state NOT IN ('QUEUED','DISPATCHING')""", (cutoff,)))
             deleted("item_pics", self.db.execute("""DELETE FROM item_pics
-              WHERE updated_at<? AND item_id NOT IN (SELECT item_id FROM chat_state)""", (cutoff,)))
+              WHERE updated_at<? AND sync_pic='' AND item_id NOT IN (SELECT item_id FROM chat_state)""", (cutoff,)))
             self.db.execute("""INSERT INTO runtime_flags(name,value,updated_at) VALUES('purged_at',?,?)
               ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
                             (str(now), now))
@@ -1972,25 +1983,37 @@ class Store:
             title=excluded.title,price=excluded.price,notes=excluded.notes,updated_at=excluded.updated_at""",
                         (item_id, account_key, title, price, notes, now))
 
-    def sync_listed_items(self, account_key, items, now=None, descriptions=None):
+    def sync_listed_items(self, account_key, items, now=None, descriptions=None, image_versions=None):
         """“同步商品”入库：写入标题、价格与所属账号，资料不动（新商品资料为空）；
         descriptions {商品 ID: 闲鱼描述} 为本次读到的描述，写入 description 并记读取时间。
         返回新增与标题、价格或账号有变化的条数，以及写入描述的条数。"""
         self.account(account_key)
         now = time.time() if now is None else now
         descriptions = descriptions or {}
+        image_versions = image_versions or {}
         added = updated = described = 0
         with self.db:
+            existing = {r["item_id"]: r for r in self.db.execute(
+                "SELECT item_id,title,price,account_key,notes FROM item_notes")}
             for item in items:
                 title = item.title[:100]
-                old = self.item_note(item.item_id)
-                if old is None:
-                    added += 1
-                elif (old["title"], old["price"], old["account_key"]) != (title, item.price, account_key):
-                    updated += 1
-                if old is None or (old["title"], old["price"], old["account_key"]) != (title, item.price, account_key):
+                old = existing.get(item.item_id)
+                changed = old is None or (old["title"], old["price"], old["account_key"]) != (title, item.price, account_key)
+                if changed:
+                    if old is None:
+                        added += 1
+                    else:
+                        updated += 1
                     self._upsert_item_note(item.item_id, account_key, title, item.price,
                                            old["notes"] if old else "", now)
+                if item.pic_url:
+                    version = image_versions.get(item.item_id, "")
+                    self.db.execute("""INSERT INTO item_pics(item_id,updated_at,sync_pic,cached_url,cache_version)
+                      VALUES(?,0,?,?,?) ON CONFLICT(item_id) DO UPDATE SET sync_pic=excluded.sync_pic,
+                        cached_url=COALESCE(NULLIF(excluded.cached_url,''),cached_url),
+                        cache_version=COALESCE(NULLIF(excluded.cache_version,''),cache_version)
+                      WHERE sync_pic<>excluded.sync_pic OR excluded.cache_version<>''""",
+                                    (item.item_id, item.pic_url, item.pic_url if version else "", version))
                 if item.item_id in descriptions:
                     described += 1
                     self.db.execute("UPDATE item_notes SET description=?,description_at=? WHERE item_id=?",
@@ -2007,7 +2030,9 @@ class Store:
         return dict(row) if row else None
 
     def item_notes(self):
-        return [dict(row) for row in self.db.execute("SELECT * FROM item_notes ORDER BY updated_at DESC, item_id")]
+        return [dict(row) for row in self.db.execute("""SELECT n.*,COALESCE(p.pic_url,'') AS pic,
+          COALESCE(p.sync_pic,'') AS sync_pic,COALESCE(p.cache_version,'') AS cache_version
+          FROM item_notes n LEFT JOIN item_pics p ON p.item_id=n.item_id ORDER BY n.updated_at DESC,n.item_id""")]
 
     def item_prices(self, item_ids):
         """按商品 ID 取商品资料里的价格：{item_id: price}，没有资料或价格为空的商品不出现。"""

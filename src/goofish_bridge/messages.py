@@ -187,8 +187,8 @@ def _image_url(payload):
     return url
 
 
-def _item_pic_url(raw):
-    """会话激活事件的商品主图 itemMainPic：只接受阿里图片 CDN（*.alicdn.com），协议相对或 http 地址补成 https。
+def item_pic_url(raw):
+    """商品主图和头像地址：只接受阿里图片 CDN（*.alicdn.com），协议相对或 http 地址补成 https。
 
     探针库已脱敏，真实主图域名尚未实测，故放宽到 alicdn 子域；界面 CSP 同步放行。"""
     if not isinstance(raw, str) or len(raw) > 2048:
@@ -204,7 +204,7 @@ def _item_pic_url(raw):
     except ValueError:
         return ""
     host = parsed.hostname or ""
-    if (parsed.scheme != "https" or not host.endswith(".alicdn.com") or not parsed.path
+    if (parsed.scheme != "https" or not re.fullmatch(r"(?:[a-z0-9-]+\.)+alicdn\.com", host) or not parsed.path
             or parsed.username or parsed.password or port not in (None, 443)):
         return ""
     return raw
@@ -217,7 +217,7 @@ def profile_avatar(raw):
         url = raw["data"]["module"]["base"]["avatar"]["avatar"]
     except (KeyError, TypeError):
         return ""
-    return _item_pic_url(url)
+    return item_pic_url(url)
 
 
 def profile_nickname(raw):
@@ -305,7 +305,7 @@ def _message_item(event, extension, payload=None):
             title = source.get("title")
         if isinstance(title, str) and title.strip():
             event.setdefault("item_title", strip_markup(title).strip()[:200])
-        if pic := _item_pic_url(source.get("itemMainPic") or source.get("itemPic")):
+        if pic := item_pic_url(source.get("itemMainPic") or source.get("itemPic")):
             event.setdefault("item_pic", pic)
 
 
@@ -401,7 +401,7 @@ def session_item(raw):
         return None
     title = extensions.get("itemTitle")
     return {"cid": cid, "item_id": str(item_id), "title": title.strip()[:200] if isinstance(title, str) else "",
-            "pic": _item_pic_url(extensions.get("itemMainPic"))}
+            "pic": item_pic_url(extensions.get("itemMainPic"))}
 
 
 def session_order(raw):

@@ -1031,59 +1031,90 @@ function detailItemId(chat) {
 function detailItem(chat) {
   const itemId = detailItemId(chat);
   const item = (state.ship.items || {})[itemId] || {};
-  return { itemId, pic: item.pic || "", title: item.title || (itemId === chat.item_id ? chat.item_title : "") || "",
-           price: item.price || "" };
+  return { ...item, item_id: itemId, account_key: chat.account_key,
+           title: item.title || (itemId === chat.item_id ? chat.item_title : "") || "" };
 }
 
-// 右侧“商品”卡片：主图（点击放大）、标题与价格（标题过长省略，悬停看全文）、编辑商品资料。
+// 商品主图按本地、同步地址、聊天地址依次尝试。轮询时相同版本不重复请求。
+const itemImageKeys = new WeakMap();
+async function showItemImage(img, empty, item) {
+  const { item_id: id, cache_version: version, sync_pic: synced, pic: chatPic } = item;
+  const key = JSON.stringify([id, version, synced, chatPic]);
+  if (itemImageKeys.get(img) === key) return;
+  itemImageKeys.set(img, key);
+  img.classList.add("hidden");
+  img.removeAttribute("src");
+  empty.classList.remove("hidden");
+  empty.textContent = !id ? "会话未关联商品" : (version || synced || chatPic) ? "加载中" : "暂无主图";
+  if (!id) return;
+  const sources = [...new Set([synced, chatPic].filter(Boolean))];
+  if (version) sources.unshift(null);
+  for (const source of sources) {
+    let local = "";
+    try {
+      if (!source) {
+        const response = await fetch("/api/item-image?item_id=" + encodeURIComponent(id), {
+          headers: { "X-Token": token }
+        });
+        if (!response.ok) continue;
+        local = URL.createObjectURL(await response.blob());
+      }
+      if (itemImageKeys.get(img) !== key) return;
+      img.src = local || source;
+      await img.decode();
+      if (itemImageKeys.get(img) !== key) return;
+      if (img.naturalWidth <= 1 || img.naturalHeight <= 1) continue;
+      img.classList.remove("hidden");
+      empty.classList.add("hidden");
+      return;
+    } catch {
+      // 缓存缺失或在线地址失效，继续尝试下一来源。
+      if (itemImageKeys.get(img) !== key) return;
+    } finally {
+      if (local) URL.revokeObjectURL(local);
+    }
+  }
+  if (itemImageKeys.get(img) === key) empty.textContent = "暂无主图";
+}
+
+function showItemDetail(item) {
+  showItemImage($("detail-pic"), $("detail-empty"), item);
+  $("detail-info").textContent = (item.title || "（无标题）") + " · 商品 ID " + item.item_id;
+  state.detailItem = item;
+  $("detail-dialog").showModal();
+}
+
+function itemThumbnail(note) {
+  const img = h("img", { class: "hidden", alt: "商品主图", referrerpolicy: "no-referrer" });
+  const empty = h("span");
+  const button = h("button", { type: "button", class: "item-thumb", title: "查看商品详情",
+                               onclick: () => showItemDetail(note) }, img, empty);
+  showItemImage(img, empty, note);
+  return button;
+}
+
+// 右侧商品卡片和详情弹窗共用同一份商品信息。
 function renderItemCard(chat) {
-  const { itemId, pic, title, price } = detailItem(chat);
-  const img = $("ctx-pic");
-  if (pic && img.getAttribute("src") !== pic) img.src = pic;
-  if (!pic) img.removeAttribute("src");
-  img.classList.toggle("hidden", !pic);
-  $("ctx-pic-empty").textContent = itemId ? "暂无主图" : "会话未关联商品";
-  $("ctx-pic-empty").classList.toggle("hidden", !!pic);
+  const item = detailItem(chat);
+  const { item_id: itemId, title, price } = item;
+  showItemImage($("ctx-pic"), $("ctx-pic-empty"), item);
   $("item-detail-button").disabled = !itemId;
   $("ctx-item-title").textContent = itemId ? (title || "（无标题）") : "";
   $("ctx-item-title").title = itemId && title ? title : "";
-  $("ctx-item-price").textContent = itemId && price ? `¥${price}` : "";
+  $("ctx-item-price").textContent = itemId && price ? "¥" + price : "";
   $("ctx-item-edit").disabled = !itemId;
 }
 
-$("ctx-pic").addEventListener("error", () => {
-  $("ctx-pic").classList.add("hidden");
-  $("ctx-pic-empty").textContent = "主图加载失败";
-  $("ctx-pic-empty").classList.remove("hidden");
-});
-
 $("item-detail-button").addEventListener("click", () => {
-  const chat = state.current;
-  if (!chat) return;
-  const { itemId, pic, title } = detailItem(chat);
-  if (!itemId) return;
-  const big = $("detail-pic");
-  if (pic) big.src = pic;
-  else big.removeAttribute("src");
-  big.classList.toggle("hidden", !pic);
-  $("detail-empty").textContent = pic ? "" : "暂无主图";
-  $("detail-empty").classList.toggle("hidden", !!pic);
-  $("detail-info").textContent = `${title || "（无标题）"} · 商品 ID ${itemId}`;
-  state.detailItem = { item_id: itemId, account_key: chat.account_key, title };
-  $("detail-dialog").showModal();
+  if (!state.current) return;
+  const item = detailItem(state.current);
+  if (item.item_id) showItemDetail(item);
 });
 
 $("ctx-item-edit").addEventListener("click", () => {
-  const chat = state.current;
-  if (!chat) return;
-  const { itemId, title } = detailItem(chat);
-  if (itemId) editItem({ item_id: itemId, account_key: chat.account_key, title });
-});
-
-$("detail-pic").addEventListener("error", () => {
-  $("detail-pic").classList.add("hidden");
-  $("detail-empty").textContent = "主图加载失败，请到闲鱼查看";
-  $("detail-empty").classList.remove("hidden");
+  if (!state.current) return;
+  const item = detailItem(state.current);
+  if (item.item_id) editItem(item);
 });
 
 $("detail-edit").addEventListener("click", () => {
@@ -1298,7 +1329,7 @@ function renderItems() {
   itemPager.page = Math.min(itemPager.page, pages - 1);
   const start = itemPager.page * itemPager.size;
   $("item-notes").replaceChildren(...(notes.length ? notes.slice(start, start + itemPager.size).map((note) => h("tr", {},
-    h("td", {}, note.item_id),
+    h("td", {}, itemThumbnail(note)), h("td", {}, note.item_id),
     h("td", { class: "wrap" }, note.title || "—", note.auto_ship ? h("span", { class: "chip auto-ship" }, "自动发货") : null),
     h("td", {}, note.price || "—"),
     h("td", { class: "wrap item-notes-cell" }, note.notes || "—"),
@@ -1308,7 +1339,7 @@ function renderItems() {
         try { await api("/api/items/delete", { item_id: note.item_id }); } catch (error) { setMessage(error.message, true); }
         refreshItems();
       }))))
-    : [h("tr", {}, h("td", { colspan: 7, class: "muted" }, "暂无商品，可点“同步商品”或“新增商品资料”"))]));
+    : [h("tr", {}, h("td", { colspan: 8, class: "muted" }, "暂无商品，可点“同步商品”或“新增商品资料”"))]));
   $("items-count").textContent = `${notes.length} 个`;
   $("items-page").textContent = `第 ${itemPager.page + 1} / ${pages} 页`;
   $("items-total").textContent = `共 ${notes.length} 个商品`;
@@ -1419,11 +1450,15 @@ $("sync-items").addEventListener("click", async () => {
   renderSyncAccounts();
   const failed = [], stopped = [];
   let ok = 0, total = 0, added = 0, updated = 0, described = 0, left = 0;
+  let images = 0, imageFailures = 0, missing = 0;
   for (const [index, key] of keys.entries()) {
     $("sync-items").textContent = keys.length > 1 ? `同步中 ${index + 1}/${keys.length}…` : "同步中…";
     try {
       const result = await api("/api/items/sync", { account_key: key });
       ok += 1; total += result.total; added += result.added; updated += result.updated;
+      images += result.images_saved;
+      imageFailures += result.images_failed;
+      missing += result.images_missing;
       described += result.described; left += result.description_left;
       if (result.description_error) stopped.push(`${accountName(key)}（${result.description_error}）`);
     } catch (error) { failed.push(`${accountName(key)}（${error.message.replace(/^同步商品失败：/, "")}）`); }
@@ -1431,10 +1466,13 @@ $("sync-items").addEventListener("click", async () => {
   itemSyncing = false;
   $("sync-items").textContent = "同步商品";
   setMessage([ok ? `同步完成：成功 ${ok} 个账号，在售 ${total} 个，新增 ${added} 个，更新 ${updated} 个，读取描述 ${described} 个` : "",
+              images ? "已缓存主图 " + images + " 张" : "",
+              imageFailures ? imageFailures + " 张主图缓存失败，已有缓存不变，下次同步重试" : "",
+              missing ? missing + " 个商品未获取到主图地址" : "",
               left ? `还有 ${left} 个商品的描述下次同步再读` : "",
               stopped.length ? stopped.join("；") : "",
               failed.length ? `同步失败：${failed.join("；")}` : ""].filter(Boolean).join("\n"),
-             failed.length > 0 || stopped.length > 0);
+             failed.length > 0 || stopped.length > 0 || imageFailures > 0);
   await refreshItems();
 });
 

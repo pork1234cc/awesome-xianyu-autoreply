@@ -310,6 +310,10 @@ textarea.field { resize: vertical; }
 /* 商品表：ID、价格、账号、时间和操作列不换行并收缩到内容宽度，资料列限宽，编辑、删除按钮不被挤压。 */
 #tab-items .table td:not(.wrap) { white-space: nowrap; width: 1%; }
 #tab-items .table td.item-notes-cell { max-width: 280px; }
+.item-thumb { display: grid; place-items: center; width: 54px; height: 54px; padding: 0; border-radius: 8px;
+  background: var(--sunken); color: var(--muted); font-size: 11px; border: 1px solid var(--line); overflow: hidden; cursor: zoom-in; }
+.item-thumb img { width: 52px; height: 52px; object-fit: contain; }
+.item-thumb:hover { border-color: var(--brand-mark); }
 .settings-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; align-items: start; }
 /* 设置分类按账号 / 运行参数 / 系统分组，组名为灰色小字，组间分隔线。 */
 .snav { display: flex; flex-direction: column; gap: 2px; background: var(--panel); border-radius: 12px; box-shadow: var(--shadow-panel); padding: 6px; }

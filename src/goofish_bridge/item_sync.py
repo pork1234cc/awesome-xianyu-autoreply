@@ -10,13 +10,14 @@ from __future__ import annotations
 import random
 import time
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from goofish_bridge.account import BITBROWSER_ACCOUNT_TIMEOUT
 from goofish_bridge.bitbrowser_cookie import BitBrowserClient, BitBrowserError
 from goofish_bridge.config import bitbrowser_api_url, load_accounts
+from goofish_bridge.messages import is_item_id, item_pic_url
 from goofish_bridge.store import PRICE
 
 SITE = "https://www.goofish.com"
@@ -45,6 +46,7 @@ class ListedItem:
     title: str
     # 列表显示价（元）；带“2人小刀价”等标签时是小刀价，不一定是一口价。
     price: str
+    pic_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,19 @@ class SyncResult:
     description_left: int = 0
     # 读描述中途停止的原因；为空表示没有出错。
     description_error: str = ""
+
+
+def _main_pic(data: dict) -> str:
+    """只读商品图片字段，避免混入卖家头像、标签图标等。"""
+    for key in ("picInfo", "picUrl", "mainPic", "itemMainPic", "imageUrl", "imageInfos", "picList"):
+        candidate = data.get(key)
+        if isinstance(candidate, list):
+            candidate = candidate[0] if candidate else None
+        if isinstance(candidate, dict):
+            candidate = candidate.get("picUrl") or candidate.get("url") or candidate.get("imageUrl")
+        if url := item_pic_url(candidate):
+            return url
+    return ""
 
 
 def parse_item_list(payload: Any) -> tuple[list[ListedItem], bool]:
@@ -76,9 +91,9 @@ def parse_item_list(payload: Any) -> tuple[list[ListedItem], bool]:
             continue
         item_id, title = str(detail.get("id") or ""), str(detail.get("title") or "").strip()
         price = str((detail.get("priceInfo") or {}).get("price") or "")
-        if not item_id.isdigit() or not title or not PRICE.fullmatch(price):
+        if not is_item_id(item_id) or not item_id.strip("0") or not title or not PRICE.fullmatch(price):
             continue
-        items.append(ListedItem(item_id, title, price))
+        items.append(ListedItem(item_id, title, price, _main_pic(detail)))
     return items, data.get("nextPage") is True
 
 
@@ -144,6 +159,28 @@ def fetch_listed_items(api: BitBrowserClient, profile_id: str, expected_uid: str
             api.close(profile_id)
 
 
+def _fill_page_pictures(page, items: dict[str, ListedItem]) -> None:
+    """列表数据缺图时，从已渲染的商品链接中按 ID 找主图，不按展示位置匹配。"""
+    from playwright.sync_api import Error
+
+    try:
+        page.wait_for_timeout(250)
+        pairs = page.locator('a[href*="/item?"] img').evaluate_all("""images => images.flatMap(img => {
+          const url = new URL(img.closest("a").href);
+          if (url.origin !== location.origin || url.pathname !== "/item") return [];
+          const id = url.searchParams.get("id");
+          const box = img.getBoundingClientRect();
+          if (!id || Math.min(box.width, box.height) < 60) return [];
+          return [[id, img.dataset.src || img.currentSrc || img.src]];
+        })""")
+    except Error:
+        return
+    for item_id, address in pairs:
+        item = items.get(item_id)
+        if item and not item.pic_url and (url := item_pic_url(address)):
+            items[item_id] = replace(item, pic_url=url)
+
+
 def _scrape(endpoint: str, expected_uid: str, *, close_browser: bool, known: dict | None = None) -> SyncResult:
     from playwright.sync_api import Error, sync_playwright
 
@@ -176,7 +213,11 @@ def _scrape(endpoint: str, expected_uid: str, *, close_browser: bool, known: dic
                 for index in range(MAX_PAGES):
                     payload = _next_payload(page, lists, index, FIRST_WAIT if index == 0 else NEXT_WAIT)
                     batch, more = parse_item_list(payload)
-                    items.update((item.item_id, item) for item in batch)
+                    for item in batch:
+                        if item.pic_url or item.item_id not in items:
+                            items[item.item_id] = item
+                    if any(not item.pic_url for item in batch):
+                        _fill_page_pictures(page, items)
                     if not more:
                         return _read_descriptions(page, details, list(items.values()), known or {})
                     # 滚到底部让页面自己加载下一页。
@@ -201,6 +242,7 @@ def _read_descriptions(page, details: list, items: list[ListedItem], known: dict
 
     need = needs_description(items, known)
     descriptions: dict[str, str] = {}
+    pictures = {}
     error = ""
     for item_id in need[:MAX_DESCRIPTIONS]:
         page.wait_for_timeout(random.uniform(*DETAIL_INTERVAL) * 1000)
@@ -209,12 +251,15 @@ def _read_descriptions(page, details: list, items: list[ListedItem], known: dict
             page.goto(DETAIL_URL.format(item_id), wait_until="domcontentloaded", timeout=30000)
             payload = _next_payload(page, details, 0, DETAIL_WAIT, "商品详情页未加载出商品信息")
             descriptions[item_id] = parse_item_detail(payload)
+            pictures[item_id] = _main_pic(payload["data"]["itemDO"])
         except BitBrowserError as exc:
             error = f"读取商品描述已停止：{exc}"
             break
         except Error:
             error = "读取商品描述已停止：打开商品详情页失败"
             break
+    items = [replace(item, pic_url=pictures[item.item_id]) if not item.pic_url and pictures.get(item.item_id)
+             else item for item in items]
     return SyncResult(items, descriptions, len(need) - len(descriptions), error)
 
 

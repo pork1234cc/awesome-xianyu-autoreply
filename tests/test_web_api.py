@@ -405,6 +405,60 @@ def test_sync_items_saves_listed_items_and_reports_bitbrowser_errors(server, mon
     assert server.post("/api/items/sync", {}).status_code == 400
 
 
+def test_item_images_sync_local_api_and_failed_refresh(server, tmp_path, monkeypatch):
+    from goofish_bridge import item_images, item_sync
+    from tests.test_item_images import FIRST, SECOND, picture
+
+    urls = [FIRST, FIRST, SECOND, "", ""]
+    received = []
+
+    def download(url):
+        received.append(url)
+        return b"invalid" if len(received) == 2 else picture("red" if url == FIRST else "blue")
+
+    def sync(root, raw, key, known):
+        return item_sync.SyncResult([item_sync.ListedItem("555", "耳机", "9.90", urls.pop(0))])
+
+    monkeypatch.setattr(item_images, "_download", download)
+    monkeypatch.setattr(item_sync, "sync_account_items", sync)
+    with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
+        db.execute("INSERT INTO chat_state(account_key,account_uid,cid,item_id,updated_at) VALUES('A1','uid-a','chat','555',1)")
+        db.execute("INSERT INTO item_pics(item_id,pic_url,title,updated_at) VALUES('555','https://img.alicdn.com/chat.jpg','耳机',1)")
+
+    def run():
+        return server.post("/api/items/sync", {"account_key": "A1"}).json()
+
+    def note():
+        return server.get("/api/items").json()["notes"][0]
+
+    def main_pic():
+        return server.get("/api/item-image", params={"item_id": "555"})
+
+    assert run()["images_saved"] == 1
+    response = main_pic()
+    assert response.headers["Content-Type"] == "image/webp"
+    assert response.content == (tmp_path / "item_images" / "555.webp").read_bytes()
+    assert server.get("/api/item-image?item_id=555", token="invalid").status_code == 401
+    assert server.get("/api/item-image?item_id=../555").status_code == 404
+    version = note()["cache_version"]
+    assert version and note()["sync_pic"] == FIRST and note()["pic"].endswith("chat.jpg")
+    assert run()["images_saved"] == 0 and received == [FIRST]
+    assert run()["images_failed"] == 1
+    assert note()["sync_pic"] == SECOND and note()["cache_version"] == version
+    assert main_pic().content == response.content
+    assert run()["images_saved"] == 1
+    assert note()["cache_version"] != version and main_pic().content != response.content
+    item = server.get("/api/orders", params={"account": "A1", "cid": "chat"}).json()["items"]["555"]
+    assert item["sync_pic"] == SECOND and item["pic"].endswith("chat.jpg")
+    assert item["cache_version"] == note()["cache_version"]
+    path = tmp_path / "item_images" / "555.webp"
+    path.rename(path.with_suffix(".old"))
+    assert main_pic().status_code == 404
+    assert run()["images_saved"] == 1 and path.exists()
+    # 列表暂缺主图时，用最近一次同步地址重试或补齐文件。
+    assert received == [FIRST, SECOND, SECOND, SECOND]
+
+
 def test_opening_chat_marks_it_read(server, tmp_path):
     assert server.post("/api/chats/read", {"account": "A1", "cid": "chat"}).json()["ok"]
     with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
