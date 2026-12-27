@@ -212,6 +212,41 @@ def test_item_id_extraction_prefers_reminder_url_and_rejects_non_digits(extensio
     assert from_push(push_with(extension), "A1", "account")["item_id"] == expected
 
 
+def test_shared_item_in_history_and_summary():
+    push = from_push(push_with({"reminderContent": "[宝贝]", "itemId": "0"}), "A1", "account")
+    assert push["needs_history"] and not push["item_id"]
+    payload = {"contentType": 25, "dxCard": {"item": {"main": {
+        "targetUrl": "fleamarket://item?id=555",
+        "exContent": {"itemTitle": " 耳机 ", "itemMainPic": "//img.alicdn.com/p.jpg"}}}}}
+    event = from_history(card_history(payload), "A1", "account")
+    assert event["item_id"] == "555" and event["item_shared"]
+    assert event["item_title"] == "耳机" and event["item_pic"] == "https://img.alicdn.com/p.jpg"
+    assert "order_id" not in event
+
+
+def test_nested_card_with_item_fields_and_no_summary():
+    payload = {"cardData": json.dumps({"item": {"itemId": 777, "itemTitle": "台灯",
+                                               "itemMainPic": "https://invalid.example/p.png"}})}
+    event = from_history(card_history(payload, {"reminderUrl": "fleamarket://chat?itemId=0"}), "A1", "account")
+    assert event["item_id"] == "777" and event["item_title"] == "台灯" and not event.get("item_pic")
+    payload = {"card": {"title": "宝贝", "itemId": "555", "targetUrl": "fleamarket://item?id=777"}}
+    assert not from_history(card_history(payload), "A1", "account")["item_id"]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("看看 https://www.goofish.com/item?id=555&spm=test 这个", "555"),
+    ("https://www.goofish.com/item?id=555 https://www.goofish.com/item?id=666", ""),
+    ("https://www.goofish.com.example.org/item?id=555", ""),
+    ("https://www.goofish.com/order_detail?id=555555", ""),
+    ("商品编号 555555", ""),
+])
+def test_only_unambiguous_item_links_in_buyer_text(text, expected):
+    push = from_push(push_with({"reminderContent": text}), "A1", "account")
+    history = from_history(card_history({"contentType": 1, "text": {"text": text}}), "A1", "account")
+    for event in (push, history):
+        assert event["item_id"] == expected and "order_id" not in event
+
+
 def test_history_item_id_comes_from_extension():
     model = {"message": {"cid": "chat@goofish", "messageId": "m1", "createAt": str(int(time.time() * 1000)),
                          "extension": {"senderUserId": "buyer", "reminderUrl": "x://y?itemId=987"},
@@ -352,7 +387,16 @@ def test_session_activation_without_trusted_order_is_ignored(order_id):
     ("[我已拍下，待付款]", "待付款"),
     ("我已付款，等待你发货\n请包装好商品，并按我在闲鱼上提供的地址发货\n去发货", "待发货"),
     ("[我已付款，等待你发货]", "待发货"),
-    ("我已小刀，待刀成\n买家已付款", "待发货"),
+    ("我已小刀，待刀成\n买家已付款", "待刀成"),
+    ("[我已小刀，待刀成]", "待刀成"),
+    ("我已成功小刀，待发货\n请包装好商品，并按我在闲鱼上提供的地址发货\n去发货", "待发货"),
+    ("[我已成功小刀，待发货]", "待发货"),
+    ("未付款，买家关闭了订单", "已关闭"),
+    ("未付款，买家关闭订单\n交易履约 · 订单", "已关闭"),
+    ("小刀成功，等待买家确认信息", "待确认"),
+    ("小刀成功，等待你发货", "待发货"),
+    ("已刀成\n去发货", "待发货"),
+    ("退款成功，钱款已原路退返", "已关闭"),
     ("你已发货", "已发货"),
     ("[卖家已发货]", "已发货"),
     ("买家已确认收货，交易成功\n交易履约 · 订单\n2026-10-19 12:47:23\n去查看", "交易成功"),
@@ -360,8 +404,7 @@ def test_session_activation_without_trusted_order_is_ignored(order_id):
     ("超时未付款，系统关闭了订单", "已关闭"),
     ("[你关闭了订单，钱款已原路退返]", "已关闭"),
     ("[我发起了退款申请]", "退款中"),
-    # 未付款的小刀、提醒类和非首行出现的状态文字都不算。
-    ("我已小刀，待刀成", ""),
+    # 提醒类和非首行出现的状态文字不算。
     ("[记得及时发货]", ""),
     ("快给ta一个评价吧～\n说说这次的交易体验", ""),
     ("备注\n你已发货", ""),
@@ -377,6 +420,7 @@ def test_order_stage_reads_first_line_of_order_cards(text, stage):
     ("[我已拍下，待付款]", "seller"),
     ("我已付款，等待你发货\n请包装好商品，并按我在闲鱼上提供的地址发货\n去发货", "seller"),
     ("我已小刀，待刀成", "seller"),
+    ("我已成功小刀，待发货", "seller"),
     ("[你已发货]", "seller"),
     ("[我发起了退款申请]", "seller"),
     ("未付款，买家关闭订单\n交易履约 · 订单", "seller"),

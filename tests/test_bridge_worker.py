@@ -656,6 +656,7 @@ async def test_order_card_and_session_activation_report_order_id():
     ("success", "DONE", ""),
     ("already", "DONE", ""),
     ("biz", "FAILED", "FAIL_BIZ_ORDER_STATUS 订单状态不允许发货"),
+    ("status", "FAILED", "闲鱼拒绝发货，请核对订单号，确认订单为待发货且未退款后再试（ORDER_STATUS_ERROR）"),
     ("unconfirmed", "FAILED", "买家还没确认信息，暂时不能发货"),
     ("risk", "RISK", "触发风控，账号已暂停"),
     ("auth", "FAILED", "登录态失效（AuthRequiredError:FAIL_SYS_SESSION_EXPIRED），恢复后请重试"),
@@ -680,6 +681,8 @@ async def test_worker_consign_outcomes(monkeypatch, mode, expected, error):
             raise errors.GoofishError("x", raw={"ret": ["ORDER_ALREADY_DELIVERY::订单已发货"]})
         if mode == "biz":
             raise errors.GoofishError("x", raw={"ret": ["FAIL_BIZ_ORDER_STATUS::订单状态不允许发货"]})
+        if mode == "status":
+            raise errors.GoofishError("x", raw={"ret": ["ORDER_STATUS_ERROR::订单状态不正确"]})
         if mode == "unconfirmed":
             raise errors.GoofishError("x", raw={"ret": ["BUYER_CONFIRM_INFO::买家确认信息后才能发货"]})
         if mode == "risk":

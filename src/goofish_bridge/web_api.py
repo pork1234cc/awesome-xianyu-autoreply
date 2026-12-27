@@ -295,17 +295,20 @@ class Api:
 
         items 为订单商品与会话当前商品已记录的主图和标题，供“商品详情”弹窗显示；
         商品资料里填了价格的另带 price，显示在右侧商品标题后；填了发货说明的另带 delivery_text，发货时预填。
+        orders 的 stage 为逐单状态，未知时省略。default_order_id 为空时不自动选单。
         role 为本账号在会话里的身份，买家时界面不显示发货。"""
         key, cid = query["account"], query["cid"]
         uid = self._uid(key)
-        orders = self.store.chat_orders(key, uid, cid)
+        options = self.store.order_options(key, uid, cid)
+        orders = options["orders"]
         item_ids = [o["item_id"] for o in orders] + [self.store.chat_item(key, uid, cid)]
         items = self.store.item_pics(item_ids)
         for item_id, price in self.store.item_prices(item_ids).items():
             items.setdefault(item_id, {"pic": "", "title": ""})["price"] = price
-        for item_id, text in self.store.item_delivery_texts(item_ids).items():
+        delivery_ids = [o["item_id"] for o in orders] + [self.store.delivery_item(key, uid, cid)]
+        for item_id, text in self.store.item_delivery_texts(delivery_ids).items():
             items.setdefault(item_id, {"pic": "", "title": ""})["delivery_text"] = text
-        return {"orders": orders, "shipments": self.store.shipments(key, cid), "items": items,
+        return {**options, "shipments": self.store.shipments(key, cid), "items": items,
                 "role": self.store.chat_role(key, uid, cid)}
 
     def ship(self, query, body):

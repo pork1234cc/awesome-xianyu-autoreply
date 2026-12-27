@@ -39,6 +39,34 @@ def test_ingest_keeps_latest_item_per_chat(store):
     assert store.chat_item("A1", "uid-a", "other") == ""
 
 
+def test_homepage_chat_enriched_after_summary_without_replacing_newer_item(store):
+    incoming(store, "first")
+    inbox = incoming(store, "share", "[宝贝]", received=1001)
+    event = dict(account_key="A1", account_uid="uid-a", source_message_id="share", customer_uid="buyer",
+                 cid="chat", text="耳机", source_time=1001, received_at=1002, parse_state="OK", offline=True,
+                 message_type="card", item_id="555", item_title="耳机", item_pic="https://img.alicdn.com/p.jpg",
+                 item_shared=True)
+    assert store.ingest(event) is None
+    assert store.db.execute("SELECT item_id FROM inbox_messages WHERE id=?", (inbox,)).fetchone()[0] == "555"
+    assert store.chat_item("A1", "uid-a", "chat") == "555"
+    assert store.list_chats()[0]["item_title"] == "耳机"
+    assert store.item_pics(["555"])["555"]["pic"] == event["item_pic"]
+    incoming(store, "new", item="666", received=1003)
+    store.ingest(event)
+    store.ingest(dict(event, source_message_id="old", source_time=999))
+    assert store.chat_item("A1", "uid-a", "chat") == "666"
+
+
+def test_shared_item_cannot_select_delivery_text_for_an_unrelated_order(store):
+    store.save_item_note("555", "", title="耳机", delivery_text="发货说明", auto_ship=True)
+    store.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id="share", customer_uid="buyer",
+                      cid="chat", text="商品链接", source_time=1001, received_at=1002, parse_state="OK",
+                      message_type="text", item_id="555", item_shared=True))
+    assert store.list_chats()[0]["item_title"] == "耳机"
+    paid_chat(store, "chat", "1000002", item="", at=1010)
+    assert store.auto_ship_orders("A1", now=1020) == []
+
+
 def test_session_item_is_recorded_and_message_item_overrides_title(store):
     store.set_chat_item("A1", "uid-a", "chat", "555", "  耳机 ", now=900)
     assert store.chat_item("A1", "uid-a", "chat") == "555"
@@ -835,13 +863,128 @@ def test_auto_ship_orders_picks_paid_seller_orders_of_auto_items(store):
     store.db.execute("DELETE FROM chat_orders WHERE cid='no-order'")
     picked = store.auto_ship_orders("A1", now=now)
     assert sorted((o["cid"], o["order_id"], o["trade_text"]) for o in picked) == [
-        ("knife", "1000002", "网盘链接"), ("ok", "1000001", "网盘链接")]
+        ("ok", "1000001", "网盘链接")]
     assert {o["customer_uid"] for o in picked} == {"buyer"}
     # 失败过的订单不再自动发，由本人手动重发。
     failed = store.request_shipment("A1", "ok", "1000001", source="auto")
     store.claim_shipment("A1")
     store.finish_shipment(failed["id"], "FAILED", "x")
+    assert store.auto_ship_orders("A1", now=now) == []
+    card(store, "confirmed", "小刀成功，等待你发货", now - 5, cid="knife")
     assert [o["cid"] for o in store.auto_ship_orders("A1", now=now)] == ["knife"]
+
+
+def test_same_knife_card_can_progress_but_not_revert(store):
+    store.save_item_note("555", "", delivery_text="说明", auto_ship=True)
+    incoming(store, "first", item="555", received=990)
+    store.record_chat_order("A1", "uid-a", "chat", "1234567", item_id="555", now=999)
+    card(store, "knife", "我已小刀，待刀成\n买家已付款", 1000)
+    assert stages(store)["chat"] == "待刀成"
+    assert not store.auto_ship_orders("A1", now=1010)
+    card(store, "knife", "已刀成\n去发货", 1000)
+    card(store, "knife", "我已小刀，待刀成\n买家已付款", 1000)
+    assert stages(store)["chat"] == "待发货"
+    assert [o["order_id"] for o in store.auto_ship_orders("A1", now=1020)] == ["1234567"]
+
+
+def test_refunded_knife_order_is_not_submitted(store):
+    paid_chat(store, "chat", "1234567", at=1000, text="我已小刀，待刀成\n买家已付款")
+    card(store, "refund", "我发起了退款申请", 1010)
+    card(store, "closed", "退款成功，钱款已原路退返", 1020)
+    with pytest.raises(ValueError, match="已关闭"):
+        store.request_shipment("A1", "chat", "1234567")
+    assert not store.shipments("A1")
+    assert store.request_shipment("A1", "chat", "7654321")["state"] == "QUEUED"
+
+
+def test_order_number_on_ready_card_wins_over_late_history(store):
+    store.save_item_note("555", "", delivery_text="说明", auto_ship=True)
+    store.record_chat_order("A1", "uid-a", "chat", "1234567", item_id="555", now=990)
+    store.record_chat_order("A1", "uid-a", "chat", "9999999", item_id="555", now=995)
+    incoming(store, "pay", "[我已付款，等待你发货]", received=1000)
+    store.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id="pay", customer_uid="buyer",
+                      cid="chat", text="我已付款，等待你发货", source_time=1000, received_at=1001,
+                      parse_state="OK", message_type="card", order_id="1234567", offline=True))
+    assert store.chat_orders("A1", "uid-a", "chat")[0]["order_id"] == "1234567"
+    assert [o["order_id"] for o in store.auto_ship_orders("A1", now=1010)] == ["1234567"]
+
+
+def order_card(store, order_id, text, at, *, received=None):
+    store.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id=f"{order_id}-{at}",
+                      customer_uid="buyer", cid="chat", text=text, source_time=at, received_at=received or at,
+                      parse_state="OK", message_type="card", item_id="555", order_id=order_id, offline=True))
+
+
+def test_real_knife_cards_and_reversed_history_choose_only_ready_order(store):
+    store.save_item_note("555", "", delivery_text="说明", auto_ship=True)
+    for index, number in enumerate(("1111111", "2222222", "3333333")):
+        store.record_chat_order("A1", "uid-a", "chat", number, "555", now=1000 + index)
+    order_card(store, "1111111", "我已小刀，待刀成\n买家已付款", 960)
+    assert not store.auto_ship_orders("A1", now=1010)
+    order_card(store, "1111111", "我已成功小刀，待发货\n去发货", 972)
+    order_card(store, "2222222", "未付款，买家关闭了订单", 921, received=1010)
+    order_card(store, "3333333", "未付款，买家关闭了订单", 922, received=1011)
+    assert stages(store)["chat"] == "待发货"
+    options = store.order_options("A1", "uid-a", "chat")
+    assert options["default_order_id"] == "1111111"
+    assert [o["stage"] for o in options["orders"]] == ["待发货", "已关闭", "已关闭"]
+    assert [o["order_id"] for o in store.auto_ship_orders("A1", now=1020)] == ["1111111"]
+    with pytest.raises(ValueError, match="已关闭"):
+        store.request_shipment("A1", "chat", "3333333")
+    order_card(store, "2222222", "退款成功，钱款已原路退返", 1030)
+    assert store.order_options("A1", "uid-a", "chat")["default_order_id"] == "1111111"
+    order_card(store, "1111111", "你已发货", 1040)
+    assert not store.auto_ship_orders("A1", now=1050)
+    with pytest.raises(ValueError, match="已发货"):
+        store.request_shipment("A1", "chat", "1111111")
+
+
+def test_unlinked_legacy_cards_or_multiple_ready_orders_require_selection(store):
+    store.save_item_note("555", "", delivery_text="说明", auto_ship=True)
+    for number in ("1111111", "2222222", "3333333"):
+        store.record_chat_order("A1", "uid-a", "chat", number, "555")
+    card(store, "paid", "我已付款，等待你发货", 1000)
+    assert not store.order_options("A1", "uid-a", "chat")["default_order_id"]
+    assert not store.auto_ship_orders("A1", now=1010)
+    order_card(store, "1111111", "我已成功小刀，待发货", 1020)
+    order_card(store, "2222222", "我已付款，等待你发货", 1021)
+    assert not store.order_options("A1", "uid-a", "chat")["default_order_id"]
+    assert not store.auto_ship_orders("A1", now=1030)
+    assert store.request_shipment("A1", "chat", "2222222")["state"] == "QUEUED"
+
+
+@pytest.mark.parametrize("text,stage", [("你已发货", "已发货"), ("买家已确认收货，交易成功", "交易成功"),
+                                        ("我发起了退款申请", "退款中"), ("未付款，买家关闭了订单", "已关闭")])
+def test_terminal_card_stops_queued_and_manual_shipping(store, text, stage):
+    paid_chat(store, "chat", "1111111", at=1000)
+    queued = store.request_shipment("A1", "chat", "1111111")
+    card(store, "changed", text, 1010)
+    assert store.claim_shipment("A1") is None
+    task = store.shipment(queued["id"])
+    assert task["state"] == "FAILED" and task["attempts"] == 0 and stage in task["error"]
+    with pytest.raises(ValueError, match=stage):
+        store.request_shipment("A1", "chat", "1111111")
+
+
+def test_order_cannot_be_submitted_from_other_chat(store):
+    store.record_chat_order("A1", "uid-a", "chat", "1111111", "555")
+    order_card(store, "1111111", "你已发货", 1000)
+    with pytest.raises(ValueError, match="不属于"):
+        store.request_shipment("A1", "other", "1111111")
+
+
+def test_auto_ship_ignores_buyer_and_late_unlinked_status(store):
+    store.save_item_note("555", "", delivery_text="说明", auto_ship=True)
+    for number in ("1111111", "2222222"):
+        store.record_chat_order("A1", "uid-a", "chat", number, "555")
+    order_card(store, "1111111", "我已成功小刀，待发货", 1000)
+    card(store, "buyer", "我已修改价格，等待你付款", 1010)
+    assert not store.auto_ship_orders("A1", now=1020)
+    card(store, "ship", "你已发货", 1030)
+    options = store.order_options("A1", "uid-a", "chat")
+    assert not options["default_order_id"]
+    assert all(o.get("stage") != "待发货" for o in options["orders"])
+    assert not store.auto_ship_orders("A1", now=1040)
 
 
 def test_auto_ship_orders_skips_buyer_chats_and_uses_chat_item(store):

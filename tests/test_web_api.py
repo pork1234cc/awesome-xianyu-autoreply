@@ -440,6 +440,26 @@ def test_orders_and_manual_shipment(server, tmp_path):
     assert server.post("/api/ship", {"account": "A9", "cid": "chat", "order_id": order}).status_code == 400
 
 
+def test_multiple_orders_require_selection_and_use_per_order_status(server, tmp_path):
+    params = {"account": "A1", "cid": "chat"}
+    with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
+        db.executemany("""INSERT INTO chat_orders(account_key,account_uid,order_id,cid,item_id,source,first_seen_at,updated_at)
+          VALUES('A1','uid-a',?,'chat','555','card',?,100)""", [("1111111", 100), ("2222222", 200)])
+    assert server.get("/api/orders", params=params).json()["default_order_id"] == ""
+    with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
+        db.executemany("""INSERT INTO inbox_messages(id,account_key,account_uid,cid,customer_uid,source_message_id,
+          source_time,received_at,customer_name,text,message_type,parse_state,order_id)
+          VALUES(?,'A1','uid-a','chat','buyer',?,100,100,'交易消息',?,'card','OK',?)""",
+                       [("ready", "ready", "我已成功小刀，待发货", "1111111"),
+                        ("closed", "closed", "未付款，买家关闭了订单", "2222222")])
+    options = server.get("/api/orders", params=params).json()
+    assert options["default_order_id"] == "1111111"
+    assert [(o["order_id"], o["stage"]) for o in options["orders"]] == [("1111111", "待发货"), ("2222222", "已关闭")]
+    rejected = server.post("/api/ship", {**params, "order_id": "2222222"})
+    assert rejected.status_code == 400 and "已关闭" in rejected.json()["error"]
+    assert server.post("/api/ship", {**params, "order_id": "1111111"}).json()["shipment"]["state"] == "QUEUED"
+
+
 def test_item_delivery_text_fills_order_and_ships_with_trade_text(server, tmp_path):
     with sqlite3.connect(tmp_path / "bridge.sqlite") as db:
         db.execute("""INSERT INTO chat_orders(account_key,account_uid,order_id,cid,item_id,source,first_seen_at,updated_at)

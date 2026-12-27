@@ -64,7 +64,7 @@ const STATE_LEVEL = { ONLINE: "ok", STARTING: "warn", RECONNECTING: "warn", AUTH
 // 会话状态标签与闲鱼 App 会话筛选一致；交易成功、已关闭的会话只在“全部”中。待发货、退款中需要本人处理，数量标红。
 const STAGE_TABS = ["全部", "待下单", "待付款", "待发货", "已发货", "退款中"];
 const HOT_STAGES = ["待发货", "退款中"];
-const STAGE_CLASS = { "待下单": "", "待付款": "st-unpaid", "待发货": "st-toship", "已发货": "st-shipped",
+const STAGE_CLASS = { "待下单": "", "待刀成": "st-unpaid", "待确认": "st-unpaid", "待付款": "st-unpaid", "待发货": "st-toship", "已发货": "st-shipped",
                       "退款中": "st-refunding", "交易成功": "st-done", "已关闭": "st-closed" };
 // 店铺头像底色：按账号编号取色，删除其他账号后颜色不变。
 const AVATAR_COLORS = ["#c2410c", "#1d4ed8", "#7c3aed", "#0f766e", "#be185d", "#15803d", "#b45309", "#6d28d9",
@@ -610,7 +610,6 @@ $("chat-auto").addEventListener("change", (event) => {
 });
 
 function renderContext(chat) {
-  $("ctx-stage").replaceChildren(chat.order_stage ? h("span", { class: stageClass(chat.order_stage) }, chat.order_stage) : "");
   renderModePanel(chat);
 }
 
@@ -943,11 +942,40 @@ function resetShipButton() {
   $("ship-button").textContent = "无需物流发货";
 }
 
-// 发货说明按订单商品的商品资料预填，本人改过后不再覆盖。
-function fillShipText(chat) {
-  if (state.ship.textEdited) return;
-  const item = (state.ship.items || {})[detailItemId(chat)] || {};
-  $("ship-text").value = item.delivery_text || "";
+// 手工修改的发货说明按订单保留，切换订单时不沿用上一单的内容。
+function renderShipOrder(chat) {
+  const ship = state.ship;
+  const number = $("ship-order").value.trim();
+  const order = ship.orders.find((o) => o.order_id === number);
+  const multiple = ship.orders.length > 1;
+  $("ship-choice").classList.toggle("hidden", !multiple);
+  $("ship-number").classList.toggle("hidden", multiple && !ship.manual);
+  $("ship-select").value = ship.manual ? "manual" : order ? number : "";
+  const shipment = ship.shipments.find((s) => s.order_id === number);
+  const stage = order?.stage || (!number && !ship.orders.length ? chat.order_stage : "");
+  $("ctx-stage").replaceChildren(stage ? h("span", { class: stageClass(stage) }, stage) : "");
+  const itemId = order?.item_id || (multiple ? "" : chat.item_id);
+  const text = ship.drafts.get(number) ?? ship.items[itemId]?.delivery_text ?? "";
+  if ($("ship-text").value !== text || ship.lastStage !== stage) resetShipButton();
+  ship.lastStage = stage;
+  if ($("ship-text").value !== text) $("ship-text").value = text;
+  const buyer = ship.role === "buyer";
+  const blocked = ["退款中", "已关闭", "已发货", "交易成功"].includes(stage);
+  $("ship-button").classList.toggle("hidden", buyer);
+  $("ship-text-row").classList.toggle("hidden", buyer);
+  $("ship-button").disabled = buyer || blocked || !number || ["DONE", "QUEUED", "DISPATCHING"].includes(shipment?.state);
+  if ($("ship-button").disabled) resetShipButton();
+  if (buyer) renderShipStatus(null, "", "你是买家，不用发货");
+  else if (blocked && shipment?.state !== "DONE") renderShipStatus(null, "", "该订单" + stage + "，不能发货。");
+  else {
+    let hint = "";
+    if (multiple && !number && !ship.manual) hint = "有多笔订单，请核对闲鱼订单号后选择。";
+    else if (stage === "待刀成") hint = "请等刀成并确认闲鱼订单显示待发货后再发货。";
+    else if (stage === "待确认") hint = "请等买家确认信息，核对闲鱼订单为待发货后再发货。";
+    else if (multiple && !stage) hint = "未能关联订单状态，请在闲鱼确认该单待发货。";
+    renderShipStatus(shipment, "", hint);
+  }
+  renderItemCard(chat);
 }
 
 function renderShipStatus(shipment, error = "", hint = "") {
@@ -967,28 +995,29 @@ async function refreshShipment(chat) {
   const key = chatKey(chat);
   if (state.ship.chat !== key) {
     resetShipButton();
-    state.ship = { chat: key, edited: false, textEdited: false, armed: null, orders: [], items: {} };
+    state.ship = { chat: key, edited: false, manual: false, armed: null, orders: [], items: {},
+                   shipments: [], drafts: new Map() };
     $("ship-order").value = "";
-    $("ship-text").value = "";
-    $("ship-button").classList.remove("hidden");
-    $("ship-text-row").classList.remove("hidden");
-    renderItemCard(chat);
+    renderShipOrder(chat);
   }
+  const ship = state.ship;
   try {
     const params = new URLSearchParams({ account: chat.account_key, cid: chat.cid });
-    const { orders, shipments, items, role } = await api(`/api/orders?${params}`);
-    if (state.ship.chat !== key) return;
-    Object.assign(state.ship, { orders, items });
-    if (!state.ship.edited && orders.length) $("ship-order").value = orders[0].order_id;
-    fillShipText(chat);
-    const order = $("ship-order").value.trim();
-    // 会话卡片显示本账号是买家时不显示发货按钮，接口同样拒绝。
-    const buyer = role === "buyer";
-    $("ship-button").classList.toggle("hidden", buyer);
-    $("ship-text-row").classList.toggle("hidden", buyer);
-    if (buyer) renderShipStatus(null, "", "你是买家，不用发货");
-    else renderShipStatus(shipments.find((s) => s.order_id === order));
-    renderItemCard(chat);
+    const { orders, shipments, items, role, default_order_id: suggested } = await api("/api/orders?" + params);
+    if (state.ship !== ship) return;
+    Object.assign(ship, { orders, shipments, items, role });
+    const signature = JSON.stringify(orders.map((o) => [o.order_id, o.stage]));
+    if (ship.signature !== signature) {
+      ship.signature = signature;
+      $("ship-select").replaceChildren(h("option", { value: "" }, "请选择订单"),
+        ...orders.map((o) => h("option", { value: o.order_id }, o.order_id + " · " + (o.stage || "状态未知"))),
+        h("option", { value: "manual" }, "手动填写订单号"));
+    }
+    if (!ship.edited && $("ship-order").value !== suggested) {
+      resetShipButton();
+      $("ship-order").value = suggested || "";
+    }
+    renderShipOrder(chat);
   } catch (error) { setMessage(error.message, true); }
 }
 
@@ -1062,20 +1091,30 @@ $("detail-edit").addEventListener("click", () => {
   editItem(state.detailItem);
 });
 
-$("ship-order").addEventListener("input", () => {
+$("ship-select").addEventListener("change", (event) => {
+  const selected = event.target.value;
+  state.ship.manual = selected === "manual";
   state.ship.edited = true;
   resetShipButton();
-  if (state.current) { renderItemCard(state.current); fillShipText(state.current); }
+  $("ship-order").value = state.ship.manual ? "" : selected;
+  renderShipOrder(state.current);
+  if (state.ship.manual) $("ship-order").focus();
+});
+$("ship-order").addEventListener("input", () => {
+  state.ship.edited = true;
+  state.ship.manual = true;
+  resetShipButton();
+  if (state.current) renderShipOrder(state.current);
 });
 $("ship-text").addEventListener("input", () => {
-  state.ship.textEdited = true;
+  state.ship.drafts.set($("ship-order").value.trim(), $("ship-text").value);
   resetShipButton();
 });
 $("ship-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const chat = state.current;
   const order = $("ship-order").value.trim();
-  if (!chat) return;
+  if (!chat || $("ship-button").disabled) return;
   if (!/^\d{6,25}$/.test(order)) { renderShipStatus(null, "订单号只能是 6～25 位数字"); return; }
   if (!state.ship.armed) {
     $("ship-button").textContent = `确认发货 ${order}`;

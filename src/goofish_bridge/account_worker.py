@@ -105,6 +105,8 @@ def consign_failure(exc, attempted):
         code, _, message = first.partition("::")
         if "ORDER_ALREADY_DELIVERY" in first:
             return "DONE", ""
+        if code == "ORDER_STATUS_ERROR":
+            return "FAILED", "闲鱼拒绝发货，请核对订单号，确认订单为待发货且未退款后再试（ORDER_STATUS_ERROR）"
         if "BUYER_CONFIRM_INFO" in first:  # 2026-12-19 小刀订单付款后买家未确认信息
             return "FAILED", "买家还没确认信息，暂时不能发货"
         code = code if re.fullmatch(r"[A-Za-z0-9_.]{1,64}", code) else "未知错误码"
@@ -177,7 +179,8 @@ class Worker:
         if event.get("order_id") and event.get("cid"):
             # 订单卡片里的订单号只记录到会话上，供本人手动发货时带出，不触发任何发货动作。
             await self.emit("session_order", {"cid": event["cid"], "order_id": event["order_id"],
-                                              "item_id": event.get("item_id", ""), "source": "card"}, durable=True)
+                                              "item_id": "" if event.get("item_shared") else event.get("item_id", ""),
+                                              "source": "card"}, durable=True)
         if event.get("source_message_id"):
             self.seen_sources.add(event["source_message_id"])
             if len(self.seen_sources) > 4000:

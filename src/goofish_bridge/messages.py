@@ -6,12 +6,14 @@ import base64
 import json
 import re
 import time
+from contextlib import suppress
 from urllib.parse import parse_qs, urlsplit
 
 from goofish_bridge.goofish_adapter import normalize_id
 
 UNSUPPORTED_TEXT = "收到暂不支持解析的消息，请到闲鱼查看。"
 CARD_SUMMARIES = frozenset({
+    "[宝贝]", "[商品]", "[宝贝链接]", "[商品链接]", "[商品卡片]", "[分享宝贝]",
     "[卡片消息]", "[订单消息]", "[系统消息]", "[系统通知]", "[交易消息]",
     "[我已拍下，待付款]", "[我已付款，等待你发货]", UNSUPPORTED_TEXT,
 })
@@ -42,9 +44,12 @@ def strip_markup(text):
 _ORDER_STAGES = (
     ("我已拍下，待付款", "待付款"),
     ("我已付款，等待你发货", "待发货"),
+    ("我已成功小刀，待发货", "待发货"),  # 2026-12-27 两笔小刀订单的刀成卡片
+    ("未付款，买家关闭了订单", "已关闭"), ("未付款，买家关闭订单", "已关闭"),
     ("你已发货", "已发货"), ("卖家已发货", "已发货"),
     ("买家已确认收货，交易成功", "交易成功"), ("你已确认收货，交易成功", "交易成功"),
     ("超时未付款，系统关闭了订单", "已关闭"), ("你关闭了订单", "已关闭"),
+    ("退款成功，钱款已原路退返", "已关闭"),
     ("我发起了退款申请", "退款中"),  # 2026-12-19 测试订单实见
 )
 
@@ -63,7 +68,7 @@ def order_stage(text):
     """从订单卡片正文或方括号摘要识别订单状态，识别不了返回空串。
 
     只按首行前缀匹配，调用方须限定为卡片或系统提示，买家手打的“多久发货”等不会进来。
-    小刀卡片首行是“我已小刀，待刀成”，付款后第二行为“买家已付款”。"""
+    小刀付款可能仍在等刀成或买家确认，只有明确的卖家发货信号才进入待发货。"""
     lines = _card_lines(text)
     if not lines:
         return ""
@@ -71,8 +76,14 @@ def order_stage(text):
     for prefix, stage in _ORDER_STAGES:
         if first.startswith(prefix):
             return stage
-    if first.startswith("我已小刀") and "买家已付款" in lines[1:]:
-        return "待发货"
+    if first.startswith(("我已小刀", "小刀成功", "已刀成", "刀成了", "刀成，")):
+        if "待刀成" in first:
+            return "待刀成"
+        if any("待买家确认" in line or "等待买家确认" in line for line in lines):
+            return "待确认"
+        if "等待你发货" in first or "去发货" in lines[1:]:
+            return "待发货"
+        return "待确认"
     return ""
 
 
@@ -90,6 +101,8 @@ def order_role(text):
     """从订单卡片正文或方括号摘要判断本账号是卖家（seller）还是买家（buyer），判断不了返回空串。"""
     lines = _card_lines(text)
     first = lines[0] if lines else ""
+    if order_stage(text) == "待发货":
+        return "seller"
     return next((role for prefix, role in _ORDER_ROLES if first and first.startswith(prefix)), "")
 
 
@@ -132,7 +145,7 @@ def _display_text(payload):
             if field in _CARD_CONTAINERS and clean.startswith(("{", "[")) and len(clean) <= 65536:
                 try:
                     nested = json.loads(clean)
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
                 else:
                     visit(nested, field, depth + 1)
@@ -218,23 +231,82 @@ def profile_nickname(raw):
     return name if len(name) <= 50 else ""
 
 
-def _item_id(extension):
-    """依次读取 reminderUrl 的 itemId 参数、bizTag 与 extJson 中的 itemId；只接受纯数字，取不到返回空串。"""
-    if not isinstance(extension, dict):
-        return ""
-    candidates = []
-    url = extension.get("reminderUrl")
-    if isinstance(url, str) and len(url) <= 4096:
-        candidates += parse_qs(urlsplit(url).query).get("itemId", [])
+def _query(url):
+    if not isinstance(url, str) or len(url) > 4096:
+        return {}
+    try:
+        return parse_qs(urlsplit(url).query, max_num_fields=100)
+    except ValueError:
+        return {}
+
+
+def _valid_item(value):
+    value = str(value or "")
+    return value if is_item_id(value) and value.strip("0") else ""
+
+
+_ITEM_LINK = re.compile(
+    r"(?<![\w./])(?:https?://(?:www\.)?goofish\.com/item/?|fleamarket://item(?:_detail)?/?)\?[^\s<>\"'，。！？）】]+",
+    re.IGNORECASE,
+)
+
+
+def _link_items(text):
+    for match in _ITEM_LINK.finditer(text[:65536]):
+        query = _query(match.group())
+        for value in query.get("id", []) + query.get("itemId", []):
+            if item_id := _valid_item(value):
+                yield item_id
+
+
+def _message_item(event, extension, payload=None):
+    """优先用消息扩展里的商品，主页会话再从分享卡片或闲鱼商品直链补齐。"""
+    event["item_id"] = ""
+    if event["parse_state"] != "OK":
+        return
+    sources = [extension]
     for field in ("bizTag", "extJson"):
         raw = extension.get(field)
         try:
             parsed = json.loads(raw) if isinstance(raw, str) and len(raw) <= 65536 else raw
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, dict):
-            candidates.append(parsed.get("itemId"))
-    return next((str(c) for c in candidates if is_item_id(str(c or ""))), "")
+            sources.append(parsed)
+    url = extension.get("reminderUrl")
+    ids = _query(url).get("itemId", []) + [source.get("itemId") for source in sources]
+    item_id = next((value for candidate in ids if (value := _valid_item(candidate))), "")
+    shared = set()
+    if isinstance(url, str):
+        shared.update(_link_items(url))
+    if event["message_type"] in ("text", "text_or_summary"):
+        shared.update(_link_items(event["text"]))
+    if payload and payload.get("contentType") not in (1, 2):
+        for node in _card_nodes(payload):
+            if isinstance(node, dict):
+                sources.append(node)
+                if candidate := _valid_item(node.get("itemId")):
+                    shared.add(candidate)
+                for field in ("targetUrl", "url", "jumpUrl", "itemUrl"):
+                    if isinstance(node.get(field), str):
+                        shared.update(_link_items(node[field]))
+    if not item_id and len(shared) == 1:
+        item_id = next(iter(shared))
+        event["item_shared"] = True
+    if not item_id:
+        return
+    event["item_id"] = item_id
+    for source in sources:
+        source_id = _valid_item(source.get("itemId"))
+        if (source_id and source_id != item_id) or (not source_id and shared - {item_id}):
+            continue
+        title = source.get("itemTitle")
+        if not title and event.get("item_shared") and source_id == item_id:
+            title = source.get("title")
+        if isinstance(title, str) and title.strip():
+            event.setdefault("item_title", strip_markup(title).strip()[:200])
+        if pic := _item_pic_url(source.get("itemMainPic") or source.get("itemPic")):
+            event.setdefault("item_pic", pic)
 
 
 _ORDER_ID = re.compile(r"[0-9]{6,25}")
@@ -255,44 +327,46 @@ def _url_order_id(url):
     """“去发货”等按钮链接：查询参数 orderId / bizOrderId，或 order_detail 链接的 id 参数。"""
     if not isinstance(url, str) or len(url) > 4096 or ("order" not in url.lower()):
         return []
-    parts = urlsplit(url.strip())
-    query = parse_qs(parts.query)
+    query = _query(url)
+    if not query:
+        return []
+    parts = urlsplit(url)
     found = query.get("orderId", []) + query.get("bizOrderId", [])
     if re.search(r"order[_-]detail", (parts.netloc + parts.path).lower()):
         found += query.get("id", [])
     return found
 
 
-def _order_id(payload, extension):
-    """订单卡片里的订单号：有界遍历链接字段，并读取扩展字段 reminderUrl。
-
-    2026-11-22 测试订单的付款卡片带“去发货”按钮，zhinianboke 从按钮 targetUrl 的 orderId= 取订单号。
-    只接受纯数字；同一张卡片出现多个不同订单号时视为不可信，返回空串。"""
-    candidates, visited = [], 0
-
-    def visit(value, depth=0):
-        nonlocal visited
-        visited += 1
-        if depth > 10 or visited > 400:
+def _card_nodes(payload):
+    """卡片可能嵌套 JSON 字符串，限制遍历深度与总节点数。"""
+    stack = [(payload, 0)]
+    for _ in range(400):
+        if not stack:
             return
-        if isinstance(value, dict):
-            for child in value.values():
-                visit(child, depth + 1)
-        elif isinstance(value, list):
-            for child in value[:50]:
-                visit(child, depth + 1)
-        elif isinstance(value, str):
-            clean = value.strip()
-            if clean.startswith(("{", "[")) and len(clean) <= 65536:
-                try:
-                    nested = json.loads(clean)
-                except ValueError:
-                    return
-                visit(nested, depth + 1)
-                return
-            candidates.extend(_url_order_id(clean))
+        node, depth = stack.pop()
+        if depth > 10:
+            continue
+        if isinstance(node, str):
+            node = node.strip()
+            if node.startswith(("{", "[")) and len(node) <= 65536:
+                with suppress(ValueError, RecursionError):
+                    stack.append((json.loads(node), depth + 1))
+                continue
+        yield node
+        if isinstance(node, (dict, list)):
+            children = node.values() if isinstance(node, dict) else node[:50]
+            for child in children:
+                if len(stack) >= 400:
+                    break
+                stack.append((child, depth + 1))
 
-    visit(payload)
+
+def _order_id(payload, extension):
+    """只认卡片链接里的唯一订单号，多个不同订单号时不猜测。"""
+    candidates = []
+    for node in _card_nodes(payload):
+        if isinstance(node, str):
+            candidates.extend(_url_order_id(node))
     if isinstance(extension, dict):
         candidates.extend(_url_order_id(extension.get("reminderUrl")))
     found = {str(c) for c in candidates if is_order_id(str(c))}
@@ -323,7 +397,7 @@ def session_item(raw):
         return None
     cid, extensions = session
     item_id = extensions.get("itemId")
-    if isinstance(item_id, bool) or not is_item_id(str(item_id or "")):
+    if not _valid_item(item_id):
         return None
     title = extensions.get("itemTitle")
     return {"cid": cid, "item_id": str(item_id), "title": title.strip()[:200] if isinstance(title, str) else "",
@@ -342,7 +416,7 @@ def session_order(raw):
     if isinstance(order_id, bool) or not is_order_id(str(order_id or "")):
         return None
     item_id = extensions.get("itemId")
-    item_id = str(item_id) if not isinstance(item_id, bool) and is_item_id(str(item_id or "")) else ""
+    item_id = _valid_item(item_id)
     return {"cid": cid, "order_id": str(order_id), "item_id": item_id, "source": "session"}
 
 
@@ -380,14 +454,16 @@ def from_push(decoded, key, uid):
     item = _event(key, uid, one.get("2", ""), sender, one.get("3"), one.get("5"),
                   ext.get("reminderContent", ""), ext.get("reminderTitle", ""),
                   "text_or_summary")
-    item["item_id"] = _item_id(ext)
     summary = ext.get("reminderContent", "")
     if isinstance(summary, str) and (not summary.strip() or summary in CARD_SUMMARIES):
         item["text"] = _notice_text(ext) or item["text"]
         item["needs_history"] = True
+    elif is_notice(summary) and order_stage(summary):
+        item["needs_history"] = True
     if identity and (not isinstance(identity, str) or identity.removesuffix("@goofish") != sender):
         item["parse_state"] = "ERROR"
         item["text"] = "消息发送者字段不一致，请到闲鱼核对。"
+    _message_item(item, ext)
     return item
 
 
@@ -426,7 +502,7 @@ def from_history(model, key, uid, offline=True):
     event = _event(key, uid, message.get("cid", ""), ext.get("senderUserId", ""),
                    message.get("messageId"), message.get("createAt"), text,
                    ext.get("reminderTitle", ""), kind, offline)
-    event["item_id"] = _item_id(ext)
+    _message_item(event, ext, payload if isinstance(payload, dict) else None)
     if image_url and event["parse_state"] == "OK":
         event["image_url"] = image_url
     # 只从卡片取订单号：买家手打的文字（contentType 1）即使含链接也不识别。

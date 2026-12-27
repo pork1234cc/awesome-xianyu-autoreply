@@ -293,6 +293,8 @@ class Store:
                 self.db.execute("ALTER TABLE reply_tasks ADD COLUMN image_ref TEXT NOT NULL DEFAULT ''")
             if "item_id" not in inbox_columns:
                 self.db.execute("ALTER TABLE inbox_messages ADD COLUMN item_id TEXT NOT NULL DEFAULT ''")
+            if "order_id" not in inbox_columns:
+                self.db.execute("ALTER TABLE inbox_messages ADD COLUMN order_id TEXT NOT NULL DEFAULT ''")
             if "manual_at" not in chat_columns:
                 self.db.execute("ALTER TABLE chat_state ADD COLUMN manual_at REAL NOT NULL DEFAULT 0")
             if "manual_reason" not in chat_columns:
@@ -305,6 +307,11 @@ class Store:
                     AND o.text LIKE 'https://img.alicdn.com/%' LIMIT 1),'') WHERE message_type='image'""")
             if "item_title" not in chat_columns:
                 self.db.execute("ALTER TABLE chat_state ADD COLUMN item_title TEXT NOT NULL DEFAULT ''")
+            if "item_at" not in chat_columns:
+                self.db.execute("ALTER TABLE chat_state ADD COLUMN item_at REAL NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE chat_state SET item_at=updated_at WHERE item_id NOT IN ('','0')")
+            if "item_shared" not in chat_columns:
+                self.db.execute("ALTER TABLE chat_state ADD COLUMN item_shared INTEGER NOT NULL DEFAULT 0")
             if "read_at" not in chat_columns:
                 self.db.execute("ALTER TABLE chat_state ADD COLUMN read_at REAL NOT NULL DEFAULT 0")
             # 旧版删除账号只把账号行标记为删除（deleted_at），列保留供下方补删旧标记行。
@@ -479,11 +486,34 @@ class Store:
 
     def _enrich_card_locked(self, existing, event, account):
         """补齐同源卡片正文；更新未投递内容，已投递摘要只补发一次正文。"""
-        if (existing["message_type"] not in {"text_or_summary", "unsupported"}
-                or event.get("message_type") != "card" or event["text"] in CARD_SUMMARIES
-                or not event["text"] or existing["text"] == event["text"]):
+        if event.get("message_type") != "card" or not event["text"]:
             return
         inbox_id = existing["id"]
+        if existing["parse_state"] == "OK" and is_order_id(event.get("order_id")):
+            if existing["order_id"] and existing["order_id"] != event["order_id"]:
+                return
+            if not existing["order_id"]:
+                self.db.execute("UPDATE inbox_messages SET order_id=? WHERE id=?", (event["order_id"], inbox_id))
+        if event["text"] in CARD_SUMMARIES:
+            return
+        if existing["text"] == event["text"]:
+            if existing["message_type"] == "text_or_summary":
+                self.db.execute("UPDATE inbox_messages SET message_type='card' WHERE id=?", (inbox_id,))
+            return
+        if existing["message_type"] == "card":
+            # 只允许同源卡片向后推进，补拉到的旧副本不能重开已关闭或已发货的订单。
+            old, new = order_stage(existing["text"]), order_stage(event["text"])
+            transitions = {
+                "待付款": {"待刀成", "待确认", "待发货", "已关闭"},
+                "待刀成": {"待确认", "待发货", "退款中", "已关闭"},
+                "待确认": {"待发货", "退款中", "已关闭"},
+                "待发货": {"已发货", "交易成功", "退款中", "已关闭"},
+                "退款中": {"已关闭"},
+            }
+            if new not in transitions.get(old, ()):
+                return
+        elif existing["message_type"] not in {"text_or_summary", "unsupported"}:
+            return
         self.db.execute("UPDATE inbox_messages SET text=?,message_type='card' WHERE id=?",
                         (event["text"], inbox_id))
         if existing["parse_state"] != "OK":
@@ -610,26 +640,18 @@ class Store:
         with self.db:
             cursor = self.db.execute("""INSERT OR IGNORE INTO inbox_messages
             (id,account_key,account_uid,cid,customer_uid,source_message_id,source_time,received_at,
-             customer_name,text,message_type,parse_state,offline,item_id,image_url)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             customer_name,text,message_type,parse_state,offline,item_id,image_url,order_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
               (inbox_id, event["account_key"], event["account_uid"], event.get("cid", ""),
                event.get("customer_uid", ""), event.get("source_message_id") or None,
                source_time, event["received_at"], event.get("customer_name") or "昵称未知",
                event["text"], event["message_type"], "OK" if valid else "ERROR", int(event.get("offline", False)),
-               event.get("item_id") or "", (event.get("image_url") or "") if valid else ""))
+               event.get("item_id") or "", (event.get("image_url") or "") if valid else "",
+               event["order_id"] if valid and event["message_type"] == "card" and is_order_id(event.get("order_id")) else ""))
             if cursor.rowcount and valid and event.get("item_id"):
-                previous = self._chat_state(event["account_key"], event["account_uid"], event["cid"])["item_id"]
-                # 会话商品以最近一条携带商品 ID 的消息为准，后续无商品 ID 的消息沿用；换了商品则清空旧标题。
-                self.db.execute("""INSERT INTO chat_state(account_key,account_uid,cid,item_id,updated_at)
-                  VALUES(?,?,?,?,?) ON CONFLICT(account_key,account_uid,cid)
-                  DO UPDATE SET item_title=CASE WHEN item_id=excluded.item_id THEN item_title ELSE '' END,
-                    item_id=excluded.item_id,updated_at=excluded.updated_at""",
-                                (event["account_key"], event["account_uid"], event["cid"], event["item_id"],
-                                 time.time()))
-                if previous != event["item_id"]:
-                    self._refresh_chat_cards_locked(event["account_key"], event["account_uid"], event["cid"])
+                self._message_item_locked(event)
             if not cursor.rowcount:
-                if (valid and event.get("image_url")) or event.get("message_type") == "card":
+                if (valid and (event.get("image_url") or event.get("item_id"))) or event.get("message_type") == "card":
                     existing = self.db.execute("""SELECT * FROM inbox_messages WHERE account_key=?
                       AND account_uid=? AND cid=? AND source_message_id=?""",
                                                (event["account_key"], event["account_uid"],
@@ -643,6 +665,11 @@ class Store:
                                             (event["image_url"], existing["id"]))
                             self._queue_customer_image_locked(card_key, existing["id"], event["image_url"])
                         self._enrich_card_locked(existing, event, account)
+                        if valid and event.get("item_id") and existing["item_id"] in ("", "0", event["item_id"]):
+                            if existing["item_id"] != event["item_id"]:
+                                self.db.execute("UPDATE inbox_messages SET item_id=? WHERE id=?",
+                                                (event["item_id"], existing["id"]))
+                            self._message_item_locked(event)
                 return None
             customer_name = event.get("customer_name") or "客户"
             # 账号接入前或早于同步天数的历史只入库供本地会话页显示，不推飞书卡片、提醒或异常通知。
@@ -1153,30 +1180,43 @@ class Store:
     def chat_paused(self, key, uid, cid, now=None):
         return self._chat_state(key, uid, cid)["paused_until"] > (time.time() if now is None else now)
 
-    def set_chat_item(self, key, uid, cid, item_id, title="", pic="", now=None):
-        """会话激活事件带来的商品：买家从商品页进入聊天时记录商品 ID 与闲鱼商品标题。
+    def _message_item_locked(self, event):
+        self._set_chat_item_locked(event["account_key"], event["account_uid"], event["cid"], event["item_id"],
+                                   event.get("item_title", ""), event.get("item_pic", ""),
+                                   event.get("source_time") or event["received_at"], bool(event.get("item_shared")))
 
-        主图与标题另按商品写入 item_pics；空值不覆盖已记录的主图或标题。主图地址已由 messages 校验。"""
+    def set_chat_item(self, key, uid, cid, item_id, title="", pic="", now=None):
+        """会话激活带来的商品与消息商品共用写入逻辑。"""
         if not is_item_id(item_id):
             raise ValueError("商品 ID 只能是 1～20 位数字")
+        with self.db:
+            self._set_chat_item_locked(key, uid, cid, item_id, title, pic, time.time() if now is None else now, False)
+
+    def _set_chat_item_locked(self, key, uid, cid, item_id, title, pic, at, shared):
+        previous = self._chat_state(key, uid, cid)
+        # 补拉顺序可能与发送顺序相反。只按商品时间比较，已读和人工接管也会改 updated_at。
+        if at < previous.get("item_at", 0):
+            return
         title = (title or "").strip()[:200]
         pic = pic if isinstance(pic, str) and len(pic) <= 2048 and pic.startswith("https://") else ""
-        now = time.time() if now is None else now
-        with self.db:
-            previous = self._chat_state(key, uid, cid)
-            self.db.execute("""INSERT INTO chat_state(account_key,account_uid,cid,item_id,item_title,updated_at)
-              VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,account_uid,cid) DO UPDATE SET
-                item_id=excluded.item_id,item_title=excluded.item_title,updated_at=excluded.updated_at""",
-                            (key, uid, cid, item_id, title, now))
-            if pic or title:
-                self.db.execute("""INSERT INTO item_pics(item_id,pic_url,title,updated_at) VALUES(?,?,?,?)
-                  ON CONFLICT(item_id) DO UPDATE SET
-                    pic_url=CASE WHEN excluded.pic_url!='' THEN excluded.pic_url ELSE pic_url END,
-                    title=CASE WHEN excluded.title!='' THEN excluded.title ELSE title END,
-                    updated_at=excluded.updated_at""", (item_id, pic, title, now))
-            # 会话激活常晚于首条消息到达，商品变了就刷新该会话的飞书卡片。
-            if (previous["item_id"], previous["item_title"]) != (item_id, title):
-                self._refresh_chat_cards_locked(key, uid, cid)
+        new_title = title
+        if previous["item_id"] == item_id:
+            title = title or previous["item_title"]
+            shared = shared and bool(previous.get("item_shared"))
+        self.db.execute("""INSERT INTO chat_state(account_key,account_uid,cid,item_id,item_title,item_at,item_shared,updated_at)
+          VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_key,account_uid,cid) DO UPDATE SET
+            item_id=excluded.item_id,item_title=excluded.item_title,item_at=excluded.item_at,
+            item_shared=excluded.item_shared,updated_at=excluded.updated_at""",
+                        (key, uid, cid, item_id, title, at, int(shared), time.time()))
+        if pic or new_title:
+            self.db.execute("""INSERT INTO item_pics(item_id,pic_url,title,updated_at) VALUES(?,?,?,?)
+              ON CONFLICT(item_id) DO UPDATE SET
+                pic_url=CASE WHEN excluded.pic_url!='' THEN excluded.pic_url ELSE pic_url END,
+                title=CASE WHEN excluded.title!='' THEN excluded.title ELSE title END,
+                updated_at=excluded.updated_at WHERE item_pics.updated_at<=excluded.updated_at""",
+                            (item_id, pic, new_title, at))
+        if (previous["item_id"], previous["item_title"]) != (item_id, title):
+            self._refresh_chat_cards_locked(key, uid, cid)
 
     def item_pics(self, item_ids):
         """按商品 ID 取已记录的主图与标题：{item_id: {"pic": ..., "title": ...}}，没有记录的商品不出现。"""
@@ -1218,12 +1258,80 @@ class Store:
                 updated_at=excluded.updated_at""",
                             (key, uid, order_id, cid, item_id, str(source or "")[:20], now, now))
 
+    def _order_groups(self, key, uid, cid=None, *, since=None):
+        """一次读取订单和对应卡片。仅会话内唯一订单可沿用无单号的状态，旧库多单不猜归属。"""
+        params = (key, uid) if cid is None else (key, uid, cid)
+        scope = "" if cid is None else " AND o.cid=?"
+        rows = self.db.execute(f"""SELECT o.cid,o.order_id,o.item_id,o.source,o.first_seen_at,o.updated_at,
+                 s.state AS shipment_state
+          FROM chat_orders o LEFT JOIN shipments s USING(account_key,account_uid,order_id)
+          WHERE o.account_key=? AND o.account_uid=?{scope}
+          ORDER BY o.first_seen_at DESC,o.updated_at DESC""", params)
+        groups = {}
+        for row in rows:
+            groups.setdefault(row["cid"], {})[row["order_id"]] = dict(row)
+        if not groups:
+            return
+        # 用平台时间比较同一订单的状态，补拉时较早的卡片可能最后才入库。
+        if since is not None:
+            # 自动发货只查最近有付款的会话，仍要纳入同会话的旧订单判断是否多单待发。
+            scope += """ AND o.cid IN (SELECT cid FROM inbox_messages WHERE account_key=? AND account_uid=?
+                AND COALESCE(source_time,received_at)>=? AND parse_state='OK'
+                AND (message_type='card' OR is_notice(text)) AND order_stage(text)='待发货')"""
+            params = (*params, key, uid, since)
+        cards = self.db.execute(f"""SELECT o.cid,o.order_id,o.customer_uid,o.text,
+                 COALESCE(o.source_time,o.received_at) AS at
+          FROM inbox_messages o WHERE o.account_key=? AND o.account_uid=?{scope}
+            AND o.parse_state='OK' AND (o.message_type='card' OR is_notice(o.text))
+          ORDER BY at,o.rowid""", params)
+        unresolved, roles = {}, {}
+        for card in cards:
+            chat = card["cid"]
+            if chat not in groups:
+                continue
+            if since is not None and (role := order_role(card["text"])):
+                roles[chat] = role
+            if not (stage := order_stage(card["text"])):
+                continue
+            orders = groups[chat]
+            number = card["order_id"]
+            if not number and len(orders) == 1:
+                number = next(iter(orders))
+            if number not in orders:
+                # 卡片与单号分别入库。缺少对应订单，或多单有更新的无单号提示，暂停推断。
+                unresolved[chat] = card["at"]
+                continue
+            order = orders[number]
+            order.update(stage=stage, at=card["at"], customer_uid=card["customer_uid"])
+        for chat, by_number in groups.items():
+            if since is not None and roles.get(chat) != "seller":
+                continue
+            orders = list(by_number.values())
+            for order in orders:
+                if order["shipment_state"] == "DONE" and order.get("stage") not in ("交易成功", "退款中", "已关闭"):
+                    order["stage"] = "已发货"
+            ready = [o for o in orders if o.get("stage") == "待发货"]
+            default = ""
+            if len(ready) == 1 and ready[0]["at"] > unresolved.get(chat, -1):
+                default = ready[0]["order_id"]
+                orders.sort(key=lambda o: o["order_id"] != default)
+            elif len(orders) == 1 and chat not in unresolved:
+                default = orders[0]["order_id"]
+            for order in ready:
+                if order["at"] <= unresolved.get(chat, -1):
+                    # 无法判断后来那张退款或发货卡属于哪一单，不再展示过时的待发货标记。
+                    order.pop("stage")
+            yield chat, orders, default
+
+    def order_options(self, key, uid, cid):
+        """订单栏展示逐单状态，只有明确的默认单号才允许自动填入。"""
+        _, rows, default = next(self._order_groups(key, uid, cid), (cid, [], ""))
+        fields = ("order_id", "item_id", "source", "first_seen_at", "updated_at", "stage")
+        return {"orders": [{k: row[k] for k in fields if k in row} for row in rows],
+                "default_order_id": default}
+
     def chat_orders(self, key, uid, cid):
-        """会话的订单，最新下单（首次出现最晚）的在前；补拉重读老订单卡片只刷新 updated_at，不改变顺序。"""
-        rows = self.db.execute("""SELECT order_id,item_id,source,first_seen_at,updated_at FROM chat_orders
-          WHERE account_key=? AND account_uid=? AND cid=? ORDER BY first_seen_at DESC, updated_at DESC""",
-                               (key, uid, cid)).fetchall()
-        return [dict(order_id=r[0], item_id=r[1], source=r[2], first_seen_at=r[3], updated_at=r[4]) for r in rows]
+        return self.order_options(key, uid, cid)["orders"]
 
     def chat_role(self, key, uid, cid):
         """本账号在会话里是卖家还是买家：取最近一张能判断身份的订单卡片（messages.order_role），没有返回空串。"""
@@ -1233,31 +1341,53 @@ class Store:
         return next((role for role in (order_role(r[0]) for r in rows) if role), "")
 
     def auto_ship_orders(self, key, now=None):
-        """该自动发货的订单：卖家会话 AUTO_SHIP_WINDOW 内收到付款卡片、最近一张订单卡片仍是待发货，会话最新订单的
-        商品开了自动发货且填了发货说明，该订单还没有任何发货记录（失败也不重发）。返回 cid、买家、订单号与发货说明。"""
+        """只取可唯一定位、24 小时内待发货且从未尝试过发货的订单。"""
         uid = self.account(key)["expected_uid"]
         since = (time.time() if now is None else now) - AUTO_SHIP_WINDOW
-        paid = self.db.execute("""SELECT cid, MAX(customer_uid) FROM inbox_messages
-          WHERE account_key=? AND account_uid=? AND parse_state='OK' AND (message_type='card' OR is_notice(text))
-            AND COALESCE(source_time,received_at)>=? AND order_stage(text)='待发货' GROUP BY cid""",
-                               (key, uid, since)).fetchall()
+        notes = dict(self.db.execute("""SELECT item_id,delivery_text FROM item_notes
+          WHERE auto_ship=1 AND delivery_text<>'' AND account_key IN ('',?)""", (key,)))
+        if not notes:
+            return []
+        fallback = dict(self.db.execute("""SELECT cid,item_id FROM chat_state
+          WHERE account_key=? AND account_uid=? AND item_shared=0""", (key, uid)))
         result = []
-        for cid, customer_uid in paid:
-            latest = self.db.execute(f"""SELECT order_stage(text) FROM inbox_messages
-              WHERE account_key=? AND account_uid=? AND cid=? AND parse_state='OK'
-                AND (message_type='card' OR is_notice(text)) AND order_stage(text)!=''
-              ORDER BY {_buyer_at()} DESC, rowid DESC LIMIT 1""", (key, uid, cid)).fetchone()
-            orders = self.chat_orders(key, uid, cid)
-            if latest[0] != "待发货" or not orders or self.chat_role(key, uid, cid) != "seller":
+        for chat, orders, default in self._order_groups(key, uid, since=since):
+            order = orders[0]
+            if (not default or order.get("stage") != "待发货" or order["at"] < since
+                    or order["shipment_state"] is not None):
                 continue
-            order_id, item_id = orders[0]["order_id"], orders[0]["item_id"] or self.chat_item(key, uid, cid)
-            note = self.db.execute("SELECT delivery_text FROM item_notes WHERE item_id=? AND auto_ship=1 "
-                                   "AND delivery_text<>''", (item_id,)).fetchone()
-            shipped = self.db.execute("SELECT 1 FROM shipments WHERE account_key=? AND account_uid=? AND order_id=?",
-                                      (key, uid, order_id)).fetchone()
-            if note and not shipped:
-                result.append({"cid": cid, "customer_uid": customer_uid, "order_id": order_id, "trade_text": note[0]})
+            item = order["item_id"] or (fallback.get(chat) if len(orders) == 1 else "")
+            if item in notes:
+                result.append({"cid": chat, "customer_uid": order["customer_uid"], "order_id": default,
+                               "trade_text": notes[item]})
         return result
+
+    def _shipment_block(self, key, uid, cid, order_id, source):
+        """提交和派发前都检查。不能用另一个订单的状态阻止本单发货。"""
+        known = self.db.execute("SELECT cid FROM chat_orders WHERE account_key=? AND account_uid=? AND order_id=?",
+                                (key, uid, order_id)).fetchone()
+        if known and known[0] != cid:
+            return "该订单不属于当前会话，请核对订单号"
+        if not cid:
+            return ""
+        if self.chat_role(key, uid, cid) == "buyer":
+            return "这个会话里你是买家，不能发货"
+        options = self.order_options(key, uid, cid)
+        target = next((o for o in options["orders"] if o["order_id"] == order_id), {})
+        stage = target.get("stage", "")
+        if not known:
+            # 卡片先于会话订单事件入库，手动输入单号也要检查已收到的卡片。
+            row = self.db.execute("""SELECT order_stage(text) FROM inbox_messages
+              WHERE account_key=? AND account_uid=? AND cid=? AND order_id=? AND parse_state='OK'
+                AND message_type='card' AND order_stage(text)!=''
+              ORDER BY COALESCE(source_time,received_at) DESC,rowid DESC LIMIT 1""",
+                                  (key, uid, cid, order_id)).fetchone()
+            stage = row[0] if row else ""
+        if stage in ("退款中", "已关闭", "已发货", "交易成功"):
+            return f"该订单{stage}，请在闲鱼核对订单状态和订单号"
+        if source == "auto" and (options["default_order_id"] != order_id or stage != "待发货"):
+            return "无法确认待发货订单，请手动核对订单号"
+        return ""
 
     _SHIPMENT_FIELDS = ("id,account_key,account_uid,order_id,cid,state,error,note,"
                         "requested_at,dispatched_at,finished_at,attempts,trade_text,source")
@@ -1280,8 +1410,8 @@ class Store:
             raise ValueError("发货来源未知")
         trade_text = _delivery_text(trade_text)
         uid, now = self.account(key)["expected_uid"], time.time() if now is None else now
-        if cid and self.chat_role(key, uid, cid) == "buyer":
-            raise ValueError("这个会话里你是买家，不能发货")
+        if reason := self._shipment_block(key, uid, cid, order_id, source):
+            raise ValueError(reason)
         with self.db:
             row = self.db.execute("SELECT id,state FROM shipments WHERE account_key=? AND account_uid=? AND order_id=?",
                                   (key, uid, order_id)).fetchone()
@@ -1308,9 +1438,13 @@ class Store:
             if self.db.execute("SELECT 1 FROM shipments WHERE account_key=? AND state='DISPATCHING' LIMIT 1",
                                (key,)).fetchone():
                 return None
-            row = self.db.execute("""SELECT id FROM shipments WHERE account_key=? AND state='QUEUED'
+            row = self.db.execute("""SELECT id,account_uid,cid,order_id,source FROM shipments WHERE account_key=? AND state='QUEUED'
               ORDER BY requested_at LIMIT 1""", (key,)).fetchone()
             if row is None:
+                return None
+            if reason := self._shipment_block(key, row["account_uid"], row["cid"], row["order_id"], row["source"]):
+                self.db.execute("""UPDATE shipments SET state='FAILED',error=?,finished_at=?
+                  WHERE id=? AND state='QUEUED'""", (reason, now, row["id"]))
                 return None
             self.db.execute("""UPDATE shipments SET state='DISPATCHING',dispatched_at=?,attempts=attempts+1
               WHERE id=?""", (now, row[0]))
@@ -1354,6 +1488,11 @@ class Store:
             self.db.execute("""INSERT INTO chat_state(account_key,account_uid,cid,read_at,updated_at)
               VALUES(?,?,?,?,?) ON CONFLICT(account_key,account_uid,cid) DO UPDATE SET
                 read_at=MAX(read_at,excluded.read_at),updated_at=excluded.updated_at""", (key, uid, cid, now, now))
+
+    def delivery_item(self, key, uid, cid):
+        """只有平台关联的商品可用于订单缺少商品号时的发货说明。"""
+        state = self._chat_state(key, uid, cid)
+        return "" if state.get("item_shared") else state["item_id"]
 
     def chat_item(self, key, uid, cid):
         return self._chat_state(key, uid, cid)["item_id"]
@@ -1550,7 +1689,7 @@ class Store:
                  CASE WHEN r.at>{_buyer_at("m")} THEN r.at ELSE m.received_at END AS last_at,
                  a.name AS account_name,
                  COALESCE(s.item_id,'') AS item_id,
-                 COALESCE(s.item_title,'') AS item_title,
+                 COALESCE(NULLIF(n.title,''),NULLIF(s.item_title,''),p.title,'') AS item_title,
                  COALESCE(s.paused_until,0) AS paused_until, COALESCE(s.pause_reason,'') AS pause_reason,
                  COALESCE(s.manual_at,0) AS manual_at, COALESCE(s.manual_reason,'') AS manual_reason,
                  COALESCE(l.decision,'') AS decision, COALESCE(l.detail,'') AS detail,
@@ -1561,6 +1700,8 @@ class Store:
           JOIN accounts a ON a.account_key=m.account_key
           LEFT JOIN own_latest r ON r.inbox_id=m.id AND r.rank=1
           LEFT JOIN chat_state s ON s.account_key=m.account_key AND s.account_uid=m.account_uid AND s.cid=m.cid
+          LEFT JOIN item_notes n ON n.item_id=s.item_id
+          LEFT JOIN item_pics p ON p.item_id=s.item_id
           LEFT JOIN auto_reply_log l ON l.inbox_message_id=m.id
           LEFT JOIN latest_stage o ON o.account_key=m.account_key AND o.account_uid=m.account_uid AND o.cid=m.cid
             AND o.rank=1
