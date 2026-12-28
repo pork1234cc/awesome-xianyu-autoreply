@@ -43,7 +43,8 @@ class FakeTable:
         self.columns.append(field)
 
     def records(self, token, table_id, names):
-        assert table_id == "privateTab" and token == "privateBase" and names == list(SPEC)
+        assert table_id == "privateTab" and token == "privateBase"
+        assert names == [key for key in SPEC if key in {field["field_name"] for field in self.columns}]
         return self.rows
 
 
@@ -129,6 +130,39 @@ def test_resume_after_partial_creation_and_damaged_file(products, monkeypatch):
     with pytest.raises(BitableError, match="未自动新建"):
         ensure_table(client, path, "owner")
     assert len(client.calls) == 3
+
+
+def test_selected_windows_pending_and_legacy_columns(products):
+    service, client, path = products
+    ensure_table(client, path, "owner")
+    client.calls.clear()
+    assert SPEC["规格"]["type"] == 1 and SPEC["发布状态"]["type"] == 3
+    client.rows = [{"fields": {"比特窗口序号": number, "发布状态": status, "规格": [{"text": "电子版"}]}}
+                   for number, status in [(45.0, ""), (4, {"name": "待发布"}), (45, "已发布"),
+                                          (45, "暂停"), (450, None), (None, ""), (4.5, ""), (0, "")]]
+    rows = service.preview(window_seqs={45, 4})
+    assert [r["fields"]["比特窗口序号"] for r in rows] == ["45", "4"]
+    assert rows[1]["fields"]["规格"] == "电子版"
+    assert service.preview(window_seqs=set()) == []
+    client.columns = [f for f in client.columns if f["field_name"] not in {"规格", "发布状态"}]
+    client.rows = [{"fields": {"比特窗口序号": 45}}]
+    assert service.preview(window_seqs={45})[0]["fields"]["规格"] == ""
+    assert client.calls == []
+    ensure_table(client, path, "owner")
+    assert client.calls == [("field", "规格"), ("field", "发布状态")]
+
+
+def test_preview_queue_orders_per_shop_and_limits_parallel_windows():
+    rows = [{"fields": {"比特窗口序号": str(number)}, "issues": ["待检查"] if i == 1 else []}
+            for i, number in enumerate([45, 45, 46, 44, 45, 45, 47, 44, 48])]
+    plan = product_table.preview_queue(rows, [44, 46, 49, 45, 47], quantity=2, interval=30, parallel=2)
+    assert [(task["index"], task["batch"], task["position"], task["offset"]) for task in plan] == [
+        (3, 1, 1, 0), (2, 1, 1, 0), (7, 1, 2, 30),
+        (0, 2, 1, 0), (6, 2, 1, 0), (4, 2, 2, 30)]
+    assert product_table.preview_queue(rows, [49], quantity=1, interval=0, parallel=3) == []
+    serial = product_table.preview_queue(rows, [45, 44], quantity=3, interval=0, parallel=1)
+    assert [(t["batch"], t["index"], t["offset"]) for t in serial] == [
+        (1, 0, 0), (1, 4, 0), (1, 5, 0), (2, 3, 0), (2, 7, 0)]
 
 
 def test_preview_all_stores_rich_text_prices_and_attachments(products):

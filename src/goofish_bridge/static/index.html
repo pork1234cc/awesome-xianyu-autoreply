@@ -25,6 +25,8 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10"/><path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg>回复规则</button>
       <button type="button" class="nav" data-tab="items">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4z"/><path d="M3 7v10l9 4 9-4V7"/><path d="M12 11v10"/></svg>商品资料</button>
+      <button type="button" class="nav" data-tab="products">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 13v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>商品发布</button>
       <button type="button" class="nav" data-tab="knowledge">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5z"/></svg>知识库</button>
       <button type="button" class="nav" data-tab="decisions">
@@ -237,6 +239,48 @@
       </div>
     </section>
 
+    <section id="tab-products" class="tab page">
+      <div class="page-in">
+        <div class="panel publish-source">
+          <div class="publish-head">
+            <h1>飞书</h1>
+            <span id="publish-shop"></span>
+            <span id="publish-hint" class="muted">仅预演，不提交闲鱼</span>
+            <button type="button" id="publish-chat" class="btn sm">返回会话</button>
+          </div>
+          <div class="publish-settings">
+            <strong>发布设置</strong>
+            <label>每店数量<input class="field" type="number" id="publish-quantity" min="1" value="1" required></label>
+            <label>每店间隔（秒）<input class="field" type="number" id="publish-interval" min="0" value="30" required></label>
+            <label>并发窗口<input class="field" type="number" id="publish-parallel" min="1" value="3" required></label>
+            <label class="switch" title="仅保存偏好，预演时不会打开比特窗口"><input type="checkbox" id="publish-headless">无头模式</label>
+            <button type="button" class="btn primary" id="products-plan" disabled>预演队列</button>
+          </div>
+        </div>
+        <div class="panel publish-pending">
+          <div class="panel-head">
+            <h2 id="products-title">待发布</h2><span id="products-count" class="muted" role="status"></span>
+            <button type="button" class="btn sm" id="products-read">刷新</button>
+          </div>
+          <div class="tbl-wrap">
+            <table class="table" aria-label="待发布商品">
+              <thead><tr><th>窗口</th><th>标题</th><th id="products-category">类目</th><th id="products-spec">规格</th><th>价格</th><th>库存</th><th id="products-status">状态</th></tr></thead>
+              <tbody id="products-list"></tbody>
+            </table>
+          </div>
+          <div class="pager items-pager hidden" id="products-pager">
+            <button type="button" id="products-prev" class="btn sm">上一页</button>
+            <span class="muted" id="products-page"></span>
+            <button type="button" id="products-next" class="btn sm">下一页</button>
+            <select id="products-size" class="field" aria-label="商品预览每页条数">
+              <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
+            </select>
+            <span class="muted" id="products-total"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section id="tab-settings" class="tab page">
       <div class="page-in">
         <div class="page-head"><h1>系统设置</h1></div>
@@ -249,7 +293,6 @@
             <button type="button" data-section="ai">AI 模型</button>
             <button type="button" data-section="sync">消息同步</button>
             <button type="button" data-section="feishu">飞书推送</button>
-            <button type="button" data-section="products">商品发布表</button>
             <div class="snav-label">系统</div>
             <button type="button" data-section="guide">使用教程</button>
             <button type="button" data-section="theme">切换主题</button>
@@ -408,13 +451,9 @@
                 <div id="feishu-step-cred" class="step">
                   <span class="num">1</span>
                   <div>
-                    <div class="step-head"><h3>创建机器人和商品发布表</h3><button id="feishu-register-start" type="button" class="btn sm">扫码创建</button></div>
+                    <div class="step-head"><h3>创建机器人</h3><button id="feishu-register-start" type="button" class="btn sm">扫码创建</button></div>
                     <p id="feishu-app" class="muted step-note"></p>
                     <p class="muted step-note">扫码后将创建「闲鱼工作台」多维表格，扫码人可编辑。重新扫码会关联新应用和新表。</p>
-                    <div class="inline product-shortcut">
-                      <button type="button" class="btn sm" id="products-go">商品发布表</button>
-                      <span id="products-short-status" class="muted" role="status"></span>
-                    </div>
                     <div id="feishu-register" class="step-box register-box hidden">
                       <div id="feishu-register-qr" class="register-qr"></div>
                       <div class="bind-actions">
@@ -446,40 +485,19 @@
                   </div>
                 </div>
               </div>
+              <div class="product-table-line">
+                <strong>数据表</strong><span class="product-table-name">商品发布</span>
+                <span id="products-state" class="state idle" role="status">正在检查</span>
+                <button type="button" class="btn sm" id="products-ensure" disabled>检查并补齐</button>
+                <button type="button" class="btn sm" id="products-open" disabled>打开飞书表格</button>
+              </div>
+              <div id="products-error" role="alert"></div>
               <div class="sp-foot">
                 <span class="msg" data-hint=""></span>
                 <button data-bridge="restart" type="button" class="btn hidden">重启服务</button>
                 <button type="submit" class="btn primary">保存</button>
               </div>
             </form>
-
-            <div id="section-products" class="panel hidden" data-panel="products">
-              <div class="panel-head">
-                <h2>商品发布表</h2>
-                <span id="products-state" class="state idle" role="status">正在检查</span>
-                <button type="button" class="btn sm" id="products-connect">扫码创建</button>
-                <button type="button" class="btn sm" id="products-ensure" disabled>检查并补齐</button>
-                <button type="button" class="btn sm" id="products-open" disabled>打开飞书表格</button>
-              </div>
-              <div class="product-toolbar">
-                <select id="products-window" class="field" aria-label="按比特窗口序号筛选" disabled>
-                  <option value="">全部窗口</option>
-                </select>
-                <span class="muted" id="products-count">仅读取预览，不会发布到闲鱼</span>
-                <button type="button" id="products-read" class="btn primary" disabled>读取预览</button>
-              </div>
-              <div id="products-error" role="alert"></div>
-              <div id="products-list"></div>
-              <div class="pager items-pager hidden" id="products-pager">
-                <button type="button" id="products-prev" class="btn sm">上一页</button>
-                <span class="muted" id="products-page"></span>
-                <button type="button" id="products-next" class="btn sm">下一页</button>
-                <select id="products-size" class="field" aria-label="商品预览每页条数">
-                  <option value="10">10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option>
-                </select>
-                <span class="muted" id="products-total"></span>
-              </div>
-            </div>
 
             <div id="section-about" class="panel sp hidden" data-panel="about">
               <div class="sp-body tight">
@@ -580,6 +598,16 @@
                   </ul>
                 </section>
                 <section class="group">
+                  <h3 class="group-title">商品发布</h3>
+                  <ul>
+                    <li>在<b>系统设置 → 飞书推送</b>底部打开「商品发布」表。每行填一件商品，<b>比特窗口序号</b>填对应店铺的数字序号。旧表可点<b>检查并补齐</b>添加缺列。</li>
+                    <li>宝贝图片按顺序添加，首张为主图。宝贝所在地填可搜索的地点，服务可留空，两种发货时限只能选一个。预演不核验店铺的实际服务权限。</li>
+                    <li>进入<b>商品发布</b>，点左侧店铺单选，勾选可多选。列表只显示所选窗口中发布状态为空或待发布的商品，旧表没有状态列也能读取。修改飞书后点<b>刷新</b>，展开商品查看详情和待检查原因。</li>
+                    <li>设置每店数量、间隔和并发窗口数，点<b>预演队列</b>。按勾选顺序分批，同批店铺并行，每店按飞书返回顺序逐件排列，跳过待检查商品。每批从零秒计时，间隔不含实际操作耗时。</li>
+                    <li>预演不会打开比特窗口、提交到闲鱼或回写飞书。无头模式只保存偏好。点<b>返回会话</b>可继续之前的聊天。</li>
+                  </ul>
+                </section>
+                <section class="group">
                   <h3 class="group-title">知识库</h3>
                   <ul>
                     <li>在左侧<b>知识库</b>页点<b>打开</b>，在弹出的记事本里写全店通用的内容，如发货、快递、退换、常见问题。全部账号共用一份。</li>
@@ -598,8 +626,7 @@
                     <li><b>监控窗口</b>：取消勾选只停止监控，左侧不再显示该店铺，本地数据保留，重新勾选即可恢复。改完点<b>重启生效</b>。</li>
                     <li><b>消息同步</b>：同步天数决定启动时补拉几天内有新消息的会话；超过保留天数的旧消息会被清理。</li>
                     <li><b>飞书推送</b>：外出时在飞书里收客户消息并回复，先停止服务，点“扫码创建”用飞书扫码建好机器人；机器人会私聊你，回复任意内容即完成绑定，最后启用。飞书和自动回复只能开一个：开启飞书会关闭全部账号的自动回复，开启自动回复也会关闭飞书。</li>
-                    <li><b>商品发布表</b>随飞书扫码创建，不用开启消息推送。旧应用可点<b>检查并补齐</b>。如提示权限不足，先给原应用开通多维表格读写权限并发布应用版本。</li>
-                    <li>点<b>打开飞书表格</b>，每行填一件商品。<b>比特窗口序号</b>填对应店铺的数字序号，宝贝图片按顺序添加，首张为主图。宝贝所在地填可搜索的地点，服务可留空，两种发货时限只能选一个。点<b>读取预览</b>后可按窗口筛选，展开商品查看详情。预览不核验店铺的实际服务权限，也不会提交到闲鱼。</li>
+                    <li><b>商品发布表</b>随飞书扫码创建，不用开启消息推送。旧应用可在飞书推送底部新建数据表或补齐字段。如提示权限不足，先给原应用开通多维表格读写权限并发布应用版本。</li>
                     <li>带<b>重启生效</b>标记的设置，保存后要重启服务才生效。</li>
                   </ul>
                 </section>

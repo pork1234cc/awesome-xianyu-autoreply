@@ -16,7 +16,7 @@ UI_PREFS_FILE = Path("ui_prefs.json")
 THEMES = ("system", "light", "dark")
 PAGE_SIZES = (10, 20, 50)
 PAGE_SIZE_KEYS = {"rulePageSize", "itemPageSize", "decisionPageSize", "accountPageSize", "windowPageSize",
-                  "kbPageSize"}
+                  "kbPageSize", "productPageSize"}
 MAX_SYNC_ACCOUNTS = 500
 # 界面服务多线程处理请求，读改写整个文件时串行，避免同时改两项时丢掉一项。
 _lock = threading.Lock()
@@ -24,11 +24,20 @@ _lock = threading.Lock()
 listeners: list = []
 
 
+def valid_publish_settings(value) -> bool:
+    minimums = {"quantity": 1, "interval": 0, "parallel": 1}
+    return (isinstance(value, dict) and set(value) == set(minimums) | {"headless"}
+            and type(value["headless"]) is bool
+            and all(type(value[k]) is int and low <= value[k] < 2**53 for k, low in minimums.items()))
+
+
 def _valid(key: str, value) -> bool:
     if key == "theme":
         return value in THEMES
     if key in PAGE_SIZE_KEYS:
         return type(value) is int and value in PAGE_SIZES
+    if key == "publishSettings":
+        return valid_publish_settings(value)
     if key == "fold":
         return isinstance(value, dict) and set(value) == {"list", "ctx"} and all(type(v) is bool for v in value.values())
     if key == "syncAccounts":

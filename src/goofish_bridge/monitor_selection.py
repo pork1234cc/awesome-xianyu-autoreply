@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from pathlib import Path
 
 from goofish_bridge.bitbrowser_cookie import BitBrowserClient, BitBrowserError, plain_failure
@@ -111,6 +112,33 @@ def list_windows(root: Path, raw: dict, client_factory=BitBrowserClient, refresh
                            "seq": p.get("seq"), "selected": p["id"] in selected,
                            "account": bound.get(p["id"], "")}
                           for p in cache["profiles"]]
+    return result
+
+
+def bound_window_seqs(root: Path, raw: dict, account_keys: list[str]) -> dict[str, int]:
+    """沿用监控窗口按 ID 绑定的账号，序号不明确时禁止按昵称或账号编号推断。"""
+    if (not isinstance(account_keys, list) or not 1 <= len(account_keys) <= MAX_PROFILES
+            or not all(isinstance(k, str) and k.strip() for k in account_keys)
+            or len(set(account_keys)) != len(account_keys)):
+        raise ValueError("请在左侧选择闲鱼账号，不能重复选择")
+    windows = list_windows(root, raw)
+    if windows["error"]:
+        raise ValueError(windows["error"])
+    profiles = windows["profiles"]
+    counts = Counter(p["seq"] for p in profiles if type(p["seq"]) is int)
+    by_account = {}
+    for profile in profiles:
+        if profile["id"] and profile["account"]:
+            by_account.setdefault(profile["account"], []).append(profile["seq"])
+    result = {}
+    for index, key in enumerate(account_keys, 1):
+        matches = by_account.get(key, [])
+        if not matches:
+            raise ValueError(f"所选第 {index} 家店铺未绑定比特窗口或窗口已失效，请在监控窗口刷新列表并核对绑定")
+        seq = matches[0]
+        if len(matches) != 1 or type(seq) is not int or not 0 < seq < 2**53 or counts[seq] != 1:
+            raise ValueError(f"所选第 {index} 家店铺的比特窗口序号缺失或重复，请在监控窗口刷新列表并核对序号")
+        result[key] = seq
     return result
 
 

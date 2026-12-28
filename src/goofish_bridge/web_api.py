@@ -43,7 +43,7 @@ from goofish_bridge.feishu_bind import FeishuBinder
 from goofish_bridge.feishu_register import FeishuRegistrar
 from goofish_bridge.lifecycle import evidence
 from goofish_bridge.messages import is_order_id
-from goofish_bridge.product_table import ProductTable
+from goofish_bridge.product_table import ProductTable, preview_queue
 from goofish_bridge.store import HUMAN_WAIT_SECONDS, PAUSE_FOREVER, check_sync_days
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -596,7 +596,18 @@ class Api:
         return {"products": self.products.start()}
 
     def product_preview(self, query, body):
-        return {"rows": self.products.preview()}
+        if not body:
+            return {"rows": self.products.preview()}
+        if "settings" in body and not ui_prefs.valid_publish_settings(body["settings"]):
+            raise ValueError("请核对发布数量、间隔和并发窗口数")
+        windows = monitor_selection.bound_window_seqs(self.root, self.config_raw, body.get("account_keys"))
+        rows = self.products.preview(window_seqs=set(windows.values()))
+        result = {"windows": windows, "rows": rows}
+        if "settings" in body:
+            settings = body["settings"]
+            result["plan"] = preview_queue(rows, windows.values(), quantity=settings["quantity"],
+                                           interval=settings["interval"], parallel=settings["parallel"])
+        return result
 
     def product_open(self, query, body):
         self.products.open()

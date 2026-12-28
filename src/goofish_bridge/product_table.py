@@ -7,6 +7,7 @@ import re
 import threading
 import webbrowser
 from decimal import Decimal, InvalidOperation
+from itertools import zip_longest
 from urllib.parse import urlsplit
 
 from goofish_bridge import feishu_adapter
@@ -32,6 +33,7 @@ SPEC = {
     "宝贝视频": {"type": 17},
     "宝贝描述": {"type": 1},
     "分类": {"type": 1},
+    "规格": {"type": 1},
     "价格": MONEY,
     "原价": MONEY,
     "库存": {"type": 2},
@@ -41,6 +43,7 @@ SPEC = {
     "运费模板": {"type": 1},
     "支持自提": {"type": 7},
     "宝贝所在地": {"type": 1},
+    "发布状态": _choice(3, ("待发布", "已发布")),
 }
 FIELDS = [{"field_name": key, **value} for key, value in SPEC.items()]
 
@@ -51,7 +54,7 @@ def _identifier(value):
     return value
 
 
-def _schema(client, token, table_id, *, repair=False):
+def _schema(client, token, table_id, *, repair=False, preview=False):
     """只补缺列。列类型不符也不覆盖用户数据，新增后必须回读。"""
     current = {}
     for field in client.fields(token, table_id):
@@ -62,15 +65,18 @@ def _schema(client, token, table_id, *, repair=False):
     if repair and missing:
         for field in missing:
             client.create_field(token, table_id, field)
-        _schema(client, token, table_id)
-        return
+        return _schema(client, token, table_id)
+    if preview:
+        # 旧表允许直接预览，只在主动补齐时创建新列。
+        missing = [f for f in missing if f["field_name"] not in {"规格", "发布状态"}]
     if missing:
         raise BitableError("请点“检查并补齐”，缺少字段 " + "、".join(f["field_name"] for f in missing))
-    wrong = [key for key, value in SPEC.items() if current[key] != value["type"]]
+    wrong = [key for key in SPEC if key in current and current[key] != SPEC[key]["type"]]
     if wrong:
         types = {1: "文本", 2: "数字", 3: "单选", 4: "多选", 7: "复选框", 17: "附件"}
         expected = "、".join(f"「{key}」应为{types[SPEC[key]['type']]}" for key in wrong)
         raise BitableError(f"飞书字段类型不符，{expected}。请核对原表，程序未修改已有列。")
+    return [key for key in SPEC if key in current]
 
 
 def _number(value):
@@ -126,6 +132,25 @@ def preview_row(fields):
     return {"fields": row, "issues": issues}
 
 
+def preview_queue(rows, windows, *, quantity, interval, parallel):
+    """按所选店铺顺序分批。每店串行，偏移量只计算间隔，不估计实际上传耗时。"""
+    shops = {str(seq): [] for seq in windows}
+    for index, row in enumerate(rows):
+        items = shops.get(row["fields"]["比特窗口序号"])
+        if items is not None and len(items) < quantity and not row["issues"]:
+            items.append(index)
+    groups = [items for items in shops.values() if items]
+    plan = []
+    for start in range(0, len(groups), parallel):
+        batch = groups[start:start + parallel]
+        for step, indices in enumerate(zip_longest(*batch)):
+            for index in indices:
+                if index is not None:
+                    plan.append({"index": index, "batch": start // parallel + 1,
+                                 "position": step + 1, "offset": step * interval})
+    return plan
+
+
 def _load(path):
     if not path.is_file():
         return {}
@@ -176,7 +201,10 @@ class ProductTable:
         self.problem = None
 
     def _account(self):
-        app_id, secret, _ = feishu_adapter.raw_credentials(self.raw, owner=False)
+        try:
+            app_id, secret, _ = feishu_adapter.raw_credentials(self.raw, owner=False)
+        except ValueError:
+            raise BitableError("请先在飞书推送中扫码创建机器人") from None
         owner = feishu_adapter.load_owner(self.root)
         if not owner or owner["app_id"] != app_id:
             raise BitableError("请先在飞书推送中扫码创建机器人")
@@ -224,20 +252,25 @@ class ProductTable:
                 self.problem = (path, error) if error else None
                 self.running = False
 
-    def preview(self):
+    def preview(self, *, window_seqs=None):
         path, _, client = self._account()
         state = _load(path)
         if not state.get("ready") or self.running:
             raise BitableError("请先完成商品发布表的创建和字段检查")
         token, table_id = _identifier(state["token"]), _identifier(state["table_id"])
-        _schema(client, token, table_id)
+        columns = _schema(client, token, table_id, preview=True)
         rows = []
-        for record in client.records(token, table_id, list(SPEC)):
+        for record in client.records(token, table_id, columns):
             fields = record.get("fields")
             if fields is None or fields == {}:
                 continue
             if not isinstance(fields, dict):
                 raise BitableError("飞书商品记录格式有误，请核对表格")
+            if window_seqs is not None:
+                if _number(fields.get("比特窗口序号")) not in window_seqs:
+                    continue
+                if field_text(fields.get("发布状态")).strip() not in {"", "待发布"}:
+                    continue
             # 飞书可能在空行返回未勾选的复选框。显式填写的数值 0 仍需展示和校验。
             if any(value or type(value) in (int, float) for key, value in fields.items() if key in SPEC):
                 rows.append(preview_row(fields))

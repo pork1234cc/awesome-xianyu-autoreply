@@ -236,6 +236,10 @@ function renderStatus(status) {
 
   // 所选账号已被删除或不在左侧账号栏：回到“全部账号”。
   if (state.account && !(accountOf(state.account) && inRail(accountOf(state.account), status))) selectAccount("", false);
+  if (products.keys.length) {
+    const keys = products.keys.filter(key => accountOf(key) && inRail(accountOf(key), status));
+    if (keys.length !== products.keys.length) selectProductAccounts(keys);
+  }
   renderRail(status);
   renderListHead();
   renderAccountSettings(status);
@@ -245,9 +249,10 @@ function renderStatus(status) {
 // ---------- 左侧账号栏 ----------
 function accountButton({ key, name, sub, level, unread, avatarUrl, extraClass, tip }) {
   const avatar = shopAvatar(key, name, avatarUrl);
-  const active = state.tab === "chats" && state.account === key;
+  const active = state.tab === "products" ? products.keys.includes(key) : state.tab === "chats" && state.account === key;
   return h("button", { type: "button", class: `acc${extraClass ? ` ${extraClass}` : ""}${active ? " on" : ""}`,
-                       title: tip, "aria-label": tip, "data-unread": unread > 0, onclick: () => selectAccount(key) },
+                       title: tip, "aria-label": tip, "data-unread": unread > 0,
+                       onclick: () => state.tab === "products" ? selectProductAccounts([key]) : selectAccount(key) },
     h("span", { class: "acc-av" }, avatar, unread > 0 ? h("span", { class: "badge" }, unread > 99 ? "99+" : unread) : null,
       level ? h("span", { class: `dot ${level}` }) : null),
     h("span", { class: "acc-text" }, h("span", { class: "acc-name" }, name),
@@ -260,7 +265,8 @@ function renderRail(status) {
     auto: a.auto_reply_enabled, unread: a.unread || 0, error: a.error || "", avatar: a.avatar_url || "" }))
     .sort((a, b) => a.key.localeCompare(b.key, "zh-CN", { numeric: true }));
   // 内容未变不重建，避免每 3 秒轮询打断悬停和滚动。
-  const signature = JSON.stringify([accounts, state.account, state.tab]);
+  const publishing = state.tab === "products";
+  const signature = JSON.stringify([accounts, state.account, state.tab, products.keys, products.windows]);
   if (signature === state.railSig) return;
   state.railSig = signature;
   const box = $("rail-accs");
@@ -269,16 +275,26 @@ function renderRail(status) {
   // 标题即“全部账号”入口：全部账号状态时高亮，右侧为全部店铺的未读合计。
   const all = $("rail-all");
   all.disabled = !accounts.length;
+  const selectedAll = products.keys.length === accounts.length;
+  all.title = publishing ? (selectedAll ? "取消全选" : "全选店铺") : "显示全部账号的会话";
+  all.onclick = () => publishing ? selectProductAccounts(selectedAll ? [] : accounts.map(a => a.key)) : selectAccount("");
   all.classList.toggle("on", accounts.length > 0 && state.tab === "chats" && state.account === "");
-  all.replaceChildren(h("span", {}, accounts.length ? `店铺账号（${accounts.length}）` : "暂无账号：到“系统设置 → 监控窗口”勾选"),
+  const caption = publishing ? all.title + "（" + products.keys.length + "/" + accounts.length + "）" : `店铺账号（${accounts.length}）`;
+  all.replaceChildren(h("span", {}, accounts.length ? caption : "暂无账号：到“系统设置 → 监控窗口”勾选"),
     ...(total > 0 ? [h("span", { class: "count" }, total > 99 ? "99+" : total)] : []));
   box.replaceChildren(...accounts.map((a) => {
     const level = STATE_LEVEL[a.state] || "warn";
     const sub = a.state === "ONLINE" ? `在线 · 自动回复${a.auto ? "开" : "关"}` : label("account", a.state);
     const tip = [a.name, label("account", a.state), `自动回复${a.auto ? "开" : "关"}`,
                  a.unread ? `${a.unread} 个会话待回复` : "", a.error].filter(Boolean).join(" · ");
-    return accountButton({ key: a.key, name: a.name, sub, level, unread: a.unread, avatarUrl: a.avatar,
-                           extraClass: a.auto ? "" : "off", tip });
+    const seq = publishing && products.windows[a.key];
+    const button = accountButton({ key: a.key, name: a.name, sub: seq ? "窗口 " + seq : sub,
+      level, unread: a.unread, avatarUrl: a.avatar, extraClass: a.auto ? "" : "off", tip });
+    if (!publishing) return button;
+    const checked = products.keys.includes(a.key);
+    const checkbox = h("input", { type: "checkbox", checked, "aria-label": "勾选店铺 " + a.name,
+      onchange: () => selectProductAccounts(checked ? products.keys.filter(k => k !== a.key) : [...products.keys, a.key]) });
+    return h("div", { class: "publish-pick" }, checkbox, button);
   }));
   box.scrollTop = scroll;
   updateRailHint();
@@ -301,7 +317,6 @@ function updateRailHint() {
     $(id).textContent = `${word} ${list.length} 个店铺有新消息`;
   }
 }
-$("rail-all").addEventListener("click", () => selectAccount(""));
 $("rail-accs").addEventListener("scroll", updateRailHint);
 window.addEventListener("resize", updateRailHint);
 $("more-up").addEventListener("click", () => railHint.up?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
@@ -1937,7 +1952,6 @@ document.querySelectorAll("[data-section]").forEach((button) => button.addEventL
   document.querySelectorAll("[data-panel]").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== section));
   if (section === "guide") showGuide(null);
   if (section === "ai") refreshLocalClis();
-  if (section === "products") refreshProducts();
 }));
 
 // 使用教程：每个 section 生成一张卡片；index 为 null 时回到卡片列表。
@@ -2327,7 +2341,7 @@ const feishu = { settings: null, bind: { state: "idle" }, register: { state: "id
 const FEISHU_STEPS = ["feishu-step-cred", "feishu-step-bind", "feishu-step-enable"];
 
 function renderFeishu(settings) {
-  if (feishu.settings?.app_id !== settings.app_id) resetProducts();
+  if (feishu.settings && feishu.settings.app_id !== settings.app_id) resetProducts();
   feishu.settings = settings;
   $("feishu-form").enabled.checked = settings.enabled;
   $("feishu-app").textContent = settings.app_id ? `当前机器人：${settings.app_id}` : "";
@@ -2454,77 +2468,25 @@ $("feishu-form").addEventListener("submit", async (event) => {
   } catch (error) { footNote(form, error.message, "bad"); }
 });
 
-// 商品发布表独立于消息推送，只有手动读取才访问飞书商品记录。
-const products = { info: {}, rows: null, page: 0, timer: null, reading: false, generation: 0, request: 0 };
+// 飞书建表与待发布列表分开。店铺选择和预演都不改变当前会话。
+const products = {
+  info: {}, timer: null, request: 0, keys: [], windows: {}, rows: [], plan: null, page: 0,
+  reading: false, error: "", generation: 0, settingsVersion: 0, debounce: null,
+};
 
-function renderProducts() {
-  const info = products.info, state = info.state;
-  const list = $("products-list"), selector = $("products-window");
+function renderProductTable() {
+  const info = products.info;
   const labels = {
-    unconfigured: ["未连接飞书", "idle"], idle: ["待初始化", "warn"], running: ["正在准备", "warn"],
+    unconfigured: ["未连接飞书", "idle"], idle: ["待建表", "warn"], running: ["正在准备", "warn"],
     ready: ["已建表", "ok"], error: ["需检查", "bad"],
   };
-  const [text, tone] = labels[state] || ["正在检查", "idle"];
+  const [text, tone] = labels[info.state] || ["正在检查", "idle"];
   $("products-state").className = "state " + tone;
   $("products-state").textContent = text;
-  $("products-short-status").textContent = info.error || (state === "ready" ? "已创建，可独立读取" : text);
   $("products-error").textContent = info.error || "";
-  const busy = products.reading || state === "running";
-  $("products-connect").classList.toggle("hidden", state !== "unconfigured");
-  $("products-ensure").classList.toggle("hidden", state === "unconfigured");
-  $("products-ensure").disabled = !state || busy;
-  $("products-open").disabled = !info.openable || busy;
-  $("products-read").disabled = state !== "ready" || busy;
-  $("products-read").textContent = products.reading ? "读取中…" : "读取预览";
-  selector.disabled = busy || !products.rows?.length;
-  $("products-pager").classList.add("hidden");
-  $("products-count").textContent = "仅读取预览，不会发布到闲鱼";
-  list.replaceChildren();
-  if (!products.rows?.length || state !== "ready" || busy) {
-    const notes = {
-      unconfigured: "先在飞书推送中扫码创建机器人和表格。", idle: "点击“检查并补齐”，为当前应用准备商品发布表。",
-      running: "正在检查商品发布表和字段…", error: "解决上方问题后，再点“检查并补齐”。",
-      ready: products.reading ? "正在从飞书读取商品…" : products.rows ? "表格暂无商品，请在飞书填写后重新读取。"
-        : "打开飞书表格填写商品，再点“读取预览”。",
-    };
-    list.append(h("p", { class: "product-empty" }, notes[state] || "正在检查表格状态…"));
-    return;
-  }
-  const rows = products.rows.filter(row => !selector.value || row.window === selector.value);
-  const size = Number($("products-size").value), pages = Math.max(1, Math.ceil(rows.length / size));
-  products.page = Math.max(0, Math.min(products.page, pages - 1));
-  const warnings = rows.filter(row => row.issues.length).length;
-  $("products-count").textContent = `已读取 ${rows.length} 件 · ${warnings} 件待检查`;
-  for (const { fields: f, issues, window: seq } of rows.slice(products.page * size, (products.page + 1) * size)) {
-    const title = f.商品名称 || f.宝贝描述 || "未填写商品名称";
-    const meta = [f.分类 || "未填分类", f.宝贝图片.length + " 张图", f.宝贝所在地 || "未填地点"].join(" · ");
-    const detail = h("div", { class: "product-detail" });
-    if (issues.length) detail.append(h("span", { class: "product-issues" }, issues.join("，")));
-    for (const [label, value] of Object.entries(f)) {
-      const display = Array.isArray(value) ? value.join("、") : typeof value === "boolean" ? (value ? "是" : "否") : value;
-      if (!display && ["宝贝视频", "原价", "邮费", "运费模板"].includes(label)) continue;
-      detail.append(h("span", { class: "muted" }, label), h("span", {}, display || (label === "服务" ? "未指定" : "—")));
-    }
-    list.append(h("details", { class: "product-row" },
-      h("summary", {},
-        h("span", { title: seq }, seq === "待核对" ? "待核对" : "窗口 " + seq),
-        h("span", { class: "product-title" }, h("b", { title }, title), h("span", { class: "muted", title: meta }, meta)),
-        h("span", { class: "product-price" }, f.价格 ? "¥" + f.价格 : "未填价格", h("span", { class: "muted" }, "库存 " + (f.库存 || "—"))),
-        h("span", { class: "state " + (issues.length ? "warn" : "ok") }, issues.length ? "待检查" : "已读取")), detail));
-  }
-  $("products-pager").classList.remove("hidden");
-  $("products-page").textContent = `第 ${products.page + 1} / ${pages} 页`;
-  $("products-total").textContent = `共 ${rows.length} 件`;
-  $("products-prev").disabled = !products.page;
-  $("products-next").disabled = products.page >= pages - 1;
-}
-
-function resetProducts() {
-  products.generation++;
-  products.reading = false;
-  products.rows = null;
-  products.page = 0;
-  $("products-window").replaceChildren(h("option", { value: "" }, "全部窗口"));
+  $("products-ensure").textContent = info.state === "idle" ? "新建数据表" : "检查并补齐";
+  $("products-ensure").disabled = !info.state || ["running", "unconfigured"].includes(info.state);
+  $("products-open").disabled = !info.openable;
 }
 
 async function refreshProducts(ensure = false) {
@@ -2533,52 +2495,173 @@ async function refreshProducts(ensure = false) {
   if (ensure) {
     resetProducts();
     products.info = { state: "running" };
-    renderProducts();
+    renderProductTable();
   }
   try {
     const result = await (ensure ? api("/api/feishu/products/ensure", {}) : api("/api/feishu/products"));
     if (id !== products.request) return;
     products.info = result.products;
-    if (products.info.state !== "ready") resetProducts();
     if (products.info.state === "running") products.timer = setTimeout(refreshProducts, 1200);
-    renderProducts();
   } catch (error) {
     if (id !== products.request) return;
     products.info = { state: "error", error: error.message };
-    renderProducts();
   }
+  renderProductTable();
 }
-
-$("products-go").onclick = () => document.querySelector('[data-section="products"]').click();
-$("products-connect").onclick = () => document.querySelector('[data-section="feishu"]').click();
 $("products-ensure").onclick = () => refreshProducts(true);
 $("products-open").onclick = async () => {
   try { await api("/api/feishu/products/open", {}); }
   catch (error) { $("products-error").textContent = error.message; }
 };
-$("products-read").onclick = async () => {
-  resetProducts();
-  const generation = products.generation;
-  products.reading = true;
+
+function productRow(list, { fields: f, issues }, task) {
+  const title = f.商品名称 || f.宝贝描述 || "未填写商品名称";
+  const toggle = h("button", { type: "button", "aria-expanded": "false", title }, title);
+  const detail = h("div", { class: "product-detail" });
+  if (issues.length) detail.append(h("span", { class: "product-issues" }, issues.join("，")));
+  for (const [label, value] of Object.entries(f)) {
+    const display = Array.isArray(value) ? value.join("、") : typeof value === "boolean" ? (value ? "是" : "否") : value;
+    if (!display && ["宝贝视频", "原价", "邮费", "运费模板"].includes(label)) continue;
+    detail.append(h("span", { class: "muted" }, label), h("span", {}, display || (label === "服务" ? "未指定" : "—")));
+  }
+  const extra = h("tr", { class: "hidden" }, h("td", { colspan: 7, class: "product-extra" }, detail));
+  const cell = value => h("td", { title: value }, value || "—");
+  const status = task ? "第 " + task.position + " 件" : issues.length ? "待检查" : "待发布";
+  const row = h("tr", { class: "product-row", onclick: () => {
+    toggle.setAttribute("aria-expanded", String(!extra.classList.toggle("hidden")));
+  } }, cell(f.比特窗口序号), h("td", {}, toggle),
+    cell(task ? "第 " + task.batch + " 批" : f.分类), cell(task ? "+" + task.offset + " 秒" : f.规格),
+    cell(f.价格 ? "¥" + f.价格 : ""), cell(f.库存),
+    h("td", {}, h("span", { class: "state " + (issues.length ? "warn" : "ok") }, status)));
+  list.append(row, extra);
+}
+
+function renderProducts() {
+  const { keys, windows, reading, rows, plan, error } = products;
+  const list = $("products-list");
+  list.replaceChildren();
+  const shops = keys.map(key => accountName(key) + (windows[key] ? " · 窗口 " + windows[key] : ""));
+  $("publish-shop").title = shops.join("、");
+  $("publish-shop").textContent = shops.length > 1 ? "已选 " + shops.length + " 家店铺" : shops[0] || "请在左侧选择店铺";
+  $("products-read").disabled = reading || !keys.length;
+  $("products-read").textContent = reading ? "读取中…" : "刷新";
+  $("products-plan").disabled = reading || !keys.length || !!error || (!plan && !rows.length);
+  $("products-plan").textContent = plan ? "返回待发布" : "预演队列";
+  $("products-title").textContent = plan ? "队列预演" : "待发布";
+  $("products-category").textContent = plan ? "并发批次" : "类目";
+  $("products-spec").textContent = plan ? "批内间隔累计" : "规格";
+  $("products-status").textContent = plan ? "店内顺序" : "状态";
+  $("products-pager").classList.add("hidden");
+  const warnings = rows.filter(row => row.issues.length).length;
+  const count = plan ? plan.length : rows.length;
+  const summary = plan ? `${plan.at(-1)?.batch || 0} 批 · ${count} 件` + (warnings ? ` · 跳过 ${warnings} 件待检查` : "")
+    : "共 " + count + " 件" + (warnings ? " · " + warnings + " 件待检查" : "");
+  $("products-count").textContent = reading || error || !keys.length ? "" : summary;
+  if (!count) {
+    const message = error || (reading ? "正在从飞书读取商品…" : !keys.length ? "点击左侧店铺查看商品，勾选可多选。"
+      : plan && rows.length ? "没有通过检查的商品，请返回待发布列表展开查看原因。" : "没有待发布的商品");
+    const cell = h("td", { colspan: 7, class: "product-empty" }, h("span", { class: error ? "error" : "" }, message));
+    if (error) {
+      const windowsError = /比特|监控窗口/.test(error);
+      cell.append(h("button", { type: "button", class: "btn sm", onclick: () => {
+        switchTab("settings");
+        document.querySelector(windowsError ? '[data-section="windows"]' : '[data-section="feishu"]').click();
+        refreshSettings();
+      } }, windowsError ? "监控窗口" : "飞书推送"));
+    }
+    list.append(h("tr", {}, cell));
+    return;
+  }
+  const size = Number($("products-size").value), pages = Math.ceil(count / size);
+  products.page = Math.max(0, Math.min(products.page, pages - 1));
+  for (let i = products.page * size; i < Math.min(count, (products.page + 1) * size); i++) {
+    const task = plan?.[i];
+    productRow(list, rows[task?.index ?? i], task);
+  }
+  $("products-pager").classList.remove("hidden");
+  $("products-page").textContent = `第 ${products.page + 1} / ${pages} 页`;
+  $("products-total").textContent = `共 ${count} 件`;
+  $("products-prev").disabled = !products.page;
+  $("products-next").disabled = products.page >= pages - 1;
+}
+
+function resetProducts(reading = false) {
+  clearTimeout(products.debounce);
+  products.generation++;
+  Object.assign(products, { reading, rows: [], windows: {}, error: "", plan: null, page: 0 });
   renderProducts();
+}
+
+function selectProductAccounts(keys) {
+  products.keys = keys;
+  resetProducts(state.tab === "products" && !!keys.length);
+  if (state.tab !== "products") return;
+  renderRail(state.status);
+  if (!keys.length) return;
+  // 连续勾选时合并读取，旧请求即使晚到也不能替换新店铺的商品。
+  products.debounce = setTimeout(() => readProducts(), 220);
+}
+
+async function readProducts(settings) {
+  resetProducts(!!products.keys.length);
+  if (!products.keys.length) return;
+  const generation = products.generation;
+  const version = products.settingsVersion;
   try {
-    const result = await api("/api/feishu/products/preview", {});
+    const result = await api("/api/feishu/products/preview", { account_keys: products.keys, settings });
     if (generation !== products.generation) return;
-    products.rows = result.rows.map(row => ({
-      ...row, window: /^[1-9]\d*$/.test(row.fields.比特窗口序号) ? row.fields.比特窗口序号 : "待核对",
-    }));
-    const windows = [...new Set(products.rows.map(row => row.window))].sort((a, b) => a.localeCompare(b, "zh", { numeric: true }));
-    for (const seq of windows) $("products-window").append(h("option", { value: seq }, seq === "待核对" ? seq : "窗口 " + seq));
-    products.reading = false;
-    renderProducts();
+    products.rows = result.rows;
+    products.windows = result.windows;
+    if (version === products.settingsVersion) products.plan = result.plan || null;
   } catch (error) {
     if (generation !== products.generation) return;
-    products.reading = false;
-    renderProducts();
-    $("products-error").textContent = error.message;
+    products.error = error.message;
   }
+  products.reading = false;
+  renderProducts();
+  if (state.status) renderRail(state.status);
+}
+
+function publishSettings() {
+  const settings = { headless: $("publish-headless").checked };
+  for (const key of ["quantity", "interval", "parallel"]) {
+    const input = $("publish-" + key);
+    if (!input.reportValidity()) return null;
+    settings[key] = input.valueAsNumber;
+  }
+  return settings;
+}
+
+function showPendingProducts() {
+  products.plan = null;
+  products.page = 0;
+  renderProducts();
+}
+
+for (const key of ["quantity", "interval", "parallel", "headless"]) {
+  const input = $("publish-" + key);
+  if (key !== "headless") input.max = String(Number.MAX_SAFE_INTEGER);
+  if (prefs.publishSettings) input[key === "headless" ? "checked" : "value"] = prefs.publishSettings[key];
+  input.onchange = () => {
+    const settings = publishSettings();
+    if (settings) savePref("publishSettings", settings);
+    products.settingsVersion++;
+    if (products.plan) showPendingProducts();
+  };
+}
+$("products-plan").onclick = () => {
+  if (products.plan) return showPendingProducts();
+  const settings = publishSettings();
+  if (settings) readProducts(settings);
 };
-$("products-window").onchange = $("products-size").onchange = () => { products.page = 0; renderProducts(); };
+$("publish-chat").onclick = () => { switchTab("chats"); refreshTab(); };
+$("products-read").onclick = () => readProducts(products.plan ? publishSettings() : undefined);
+if (PAGE_SIZES.includes(prefs.productPageSize)) $("products-size").value = String(prefs.productPageSize);
+$("products-size").onchange = () => {
+  savePref("productPageSize", Number($("products-size").value));
+  products.page = 0;
+  renderProducts();
+};
 $("products-prev").onclick = () => { products.page--; renderProducts(); };
 $("products-next").onclick = () => { products.page++; renderProducts(); };
 
@@ -2606,10 +2689,11 @@ document.addEventListener("click", (event) => {
 });
 
 function switchTab(name) {
+  if (name === "products" && state.tab === "chats") products.keys = state.account ? [state.account] : [];
   state.tab = name;
   document.querySelectorAll(".nav[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   document.querySelectorAll(".tab").forEach((tab) => tab.classList.toggle("active", tab.id === `tab-${name}`));
-  // 只有会话页高亮当前账号。
+  // 会话和商品预览各自保留当前店铺。
   if (state.status) renderRail(state.status);
 }
 
@@ -2622,6 +2706,7 @@ function refreshTab() {
   if (state.tab === "chats") return Promise.all([refreshChats(), refreshTranscript()]);
   if (state.tab === "rules") return refreshRules();
   if (state.tab === "items") return refreshItems();
+  if (state.tab === "products") return readProducts();
   if (state.tab === "knowledge") return refreshKnowledge();
   if (state.tab === "decisions") return refreshDecisions();
   if (state.tab === "settings") return refreshSettings();

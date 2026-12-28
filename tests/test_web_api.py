@@ -1115,6 +1115,53 @@ def test_feishu_products_independent_of_push(server, tmp_path, feishu_env, monke
     assert server.get("/api/settings/feishu").json()["settings"]["enabled"] is False
 
 
+def test_product_preview_reuses_account_binding_and_reads_once(server, tmp_path, monkeypatch):
+    from goofish_bridge import monitor_selection, product_table
+
+    monkeypatch.setenv("BITBROWSER_API_URL", "http://127.0.0.1:1")
+    profiles = [{"id": "p1", "seq": 45, "name": "同名店"}, {"id": "p2", "seq": 41, "name": "同名店"}]
+    cache = tmp_path / monitor_selection.CACHE_FILE
+
+    def write_profiles():
+        cache.write_text(json.dumps({"api_url": "http://127.0.0.1:1", "fetched_at": 100, "profiles": profiles}),
+                         encoding="utf-8")
+
+    write_profiles()
+    for key, profile in [("A1", "p2"), ("A2", "p1")]:
+        directory = tmp_path / "accounts" / key
+        directory.mkdir(parents=True)
+        (directory / "account.json").write_text(json.dumps({"key": key, "bitbrowser_profile_id": profile}),
+                                                 encoding="utf-8")
+    calls = []
+
+    def preview(self, *, window_seqs):
+        calls.append(window_seqs)
+        return [{"fields": {"比特窗口序号": str(seq)}, "issues": []} for seq in sorted(window_seqs)]
+
+    monkeypatch.setattr(product_table.ProductTable, "preview", preview)
+    url = "/api/feishu/products/preview"
+    settings = {"quantity": 1, "interval": 0, "parallel": 1, "headless": False}
+    body = {"account_keys": ["A2", "A1"], "settings": settings}
+    result = server.post(url, body).json()
+    assert result["windows"] == {"A2": 45, "A1": 41}
+    assert [(t["batch"], t["index"]) for t in result["plan"]] == [(1, 1), (2, 0)]
+    assert server.post(url, {"account_keys": ["A1"]}).json()["windows"] == {"A1": 41}
+    for keys in [[], [""], ["A1", "A1"], ["A3"], ["A2", "A3"], "A1", None]:
+        assert server.post(url, {"account_keys": keys}).status_code == 400
+    for seq in [None, True, 41, 0, -1]:
+        profiles[0]["seq"] = seq
+        write_profiles()
+        assert "序号" in server.post(url, body).json()["error"]
+    assert calls == [{41, 45}, {41}]
+    for key, value in [("publishSettings", settings), ("productPageSize", 50)]:
+        assert server.post("/api/ui/prefs", {"key": key, "value": value}).status_code == 200
+        assert _page_prefs(server)[1][key] == value
+    for invalid in ({"quantity": 0}, {"interval": -1}, {"parallel": False}, {"headless": 1}, {"other": 1}):
+        bad = {**settings, **invalid}
+        assert server.post(url, {**body, "settings": bad}).status_code == 400
+        assert server.post("/api/ui/prefs", {"key": "publishSettings", "value": bad}).status_code == 400
+
+
 def test_feishu_register_busy_bridge_leaves_bind_error(server, tmp_path, feishu_env, feishu_calls, monkeypatch):
     """扫码成功但消息桥仍在使用飞书：凭证照常写入，绑定记为出错，停止服务后点“开始绑定”。"""
     monkeypatch.setenv("FEISHU_ENABLED", "false")
