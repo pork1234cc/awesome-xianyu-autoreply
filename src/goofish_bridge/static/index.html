@@ -79,6 +79,8 @@
               <button id="image-pick" type="button" class="icon-btn" aria-label="发送图片" title="发送图片（也可 Ctrl+V 粘贴截图或拖入图片）">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M20 16l-5-5-8 8"/></svg></button>
               <input id="reply-image" type="file" accept="image/png,image/jpeg" hidden>
+              <button id="item-pick" type="button" class="link" aria-haspopup="dialog" aria-controls="share-dialog">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-4 9 4-9 4zM3 7v10l9 4 9-4V7M12 11v10M7.5 5l9 4"/></svg>发送商品</button>
               <button type="submit" class="btn primary">发送</button>
             </div>
           </div>
@@ -488,6 +490,8 @@
                     <li>点左侧店铺看这个账号的会话，点<b>店铺账号</b>看全部账号。有新消息还没看的会话排在前面。</li>
                     <li>会话列表上方可以按买家昵称搜索，按订单状态筛选。</li>
                     <li>输入框里 Enter 发送，Shift+Enter 换行。发图片：点图片按钮、Ctrl+V 粘贴截图，或把图片拖进聊天区，支持 PNG、JPG。</li>
+                    <li>点输入框下方的<b>发送商品</b>，按标题或商品 ID 搜索，核对店铺和买家后点<b>发送</b>。列表使用当前店铺最近同步的在售商品，首次使用或上下架后请点<b>同步商品</b>。商品单独发送，保留输入框里的文字和图片。</li>
+                    <li>点击聊天记录里的商品卡片，用当前店铺的比特窗口打开详情。右键可选择<b>使用系统浏览器打开</b>或<b>复制商品链接</b>。</li>
                     <li>聊天记录上点右键可以复制文字、复制图片或另存图片；输入框上点右键可以剪切、复制、粘贴。</li>
                     <li>右侧显示订单和商品。不用寄快递的订单点<b>无需物流发货</b>，<b>发货说明</b>会一起发给买家；点<b>编辑商品资料</b>补充这个商品的说明。</li>
                     <li>会话没有商品时，买家发来的商品卡片或闲鱼商品直链可以补齐商品信息。仅凭分享内容不会自动选择发货说明。</li>
@@ -664,6 +668,21 @@
         <button value="save" class="btn primary">保存</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="share-dialog" aria-labelledby="share-title">
+    <div class="share-head">
+      <h3 id="share-title">发送商品</h3>
+      <button id="share-close" type="button" class="icon-btn" aria-label="关闭">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div id="share-to" class="muted"></div>
+    <div class="inline">
+      <input id="share-search" class="field" type="search" placeholder="搜索商品标题或 ID" aria-label="搜索商品标题或 ID" autofocus>
+      <button id="share-sync" type="button" class="btn">同步商品</button>
+    </div>
+    <div id="share-status" class="muted" role="status"></div>
+    <div id="share-list"></div>
   </dialog>
   <dialog id="detail-dialog">
     <form method="dialog">

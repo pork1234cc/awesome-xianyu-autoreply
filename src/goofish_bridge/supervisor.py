@@ -101,7 +101,8 @@ def handle_worker_event(store, event, channels, test_customer=None):
     elif kind == "history_reply":
         # 补拉历史中本人发的消息只补录显示，不触发人工接管。
         store.record_history_reply(key, uid, payload["cid"], payload["source_message_id"], payload["text"],
-                                   payload["source_time"], image_url=payload.get("image_url") or "")
+                                   payload["source_time"], image_url=payload.get("image_url") or "",
+                                   item_card=payload.get("item_card"))
     elif kind == "session_item":
         store.set_chat_item(key, uid, payload["cid"], payload["item_id"], payload.get("title", ""),
                             payload.get("pic", ""))

@@ -59,7 +59,7 @@ STORE_FREE_ROUTES = {("POST", "/api/ui/prefs"), ("POST", "/api/settings/test-bit
                      ("POST", "/api/feishu/register/cancel"),
                      ("POST", "/api/knowledge/open"), ("POST", "/api/knowledge/import"),
                      # 同步商品先在请求线程访问比特窗口，入库再单独交给数据库线程。
-                     ("POST", "/api/items/sync"),
+                     ("POST", "/api/items/sync"), ("POST", "/api/items/open"),
                      # 整理要调用模型、采纳要写知识库文件；读写数据库的部分单独交给数据库线程。
                      ("POST", "/api/knowledge/organize"), ("POST", "/api/knowledge/adopt")}
 # 第一次整理只看最近 30 天的记录。
@@ -147,8 +147,11 @@ class Api:
             ("GET", "/api/items"): self.items, ("POST", "/api/items"): self.save_item,
             ("POST", "/api/items/delete"): self.delete_item,
             ("POST", "/api/items/sync"): self.sync_items,
+            ("POST", "/api/items/open"): self.open_item,
             ("GET", "/api/orders"): self.orders, ("POST", "/api/ship"): self.ship,
             ("POST", "/api/reply-image"): self.reply_image,
+            ("GET", "/api/share-items"): self.share_items,
+            ("POST", "/api/reply-item"): self.reply_item,
             ("GET", "/api/settings"): self.settings, ("POST", "/api/settings"): self.save_settings,
             ("POST", "/api/ui/prefs"): self.save_ui_pref,
             ("POST", "/api/settings/test-bitbrowser"): self.test_bitbrowser,
@@ -250,6 +253,14 @@ class Api:
     def reply(self, query, body):
         ttl = reply_ttl(self.config_raw)
         task = self.store.enqueue_local_reply(body["account"], body["cid"], body["customer"], body["text"], ttl=ttl)
+        return {"task_id": task["task_id"]}
+
+    def share_items(self, query, body):
+        return {"items": self.store.share_items(query["account"])}
+
+    def reply_item(self, query, body):
+        task = self.store.enqueue_item_reply(body["account"], body["cid"], body["customer"], body["item_id"],
+                                             ttl=reply_ttl(self.config_raw))
         return {"task_id": task["task_id"]}
 
     def _cleanup_images(self):
@@ -412,6 +423,22 @@ class Api:
 
     def delete_item(self, query, body):
         return {"deleted": self.store.delete_item_note(body["item_id"])}
+
+    def open_item(self, query, body):
+        key = body["account"]
+        uid = self._run(lambda: self._uid(key))
+        target = body.get("target", "bitbrowser")
+        # 避免同步结束时把刚用于查看商品的临时窗口一起关闭。
+        if target == "system":
+            item_sync.open_item(self.root, self.config_raw, key, uid, body["item_id"], target)
+        elif self.item_sync_lock.acquire(blocking=False):
+            try:
+                item_sync.open_item(self.root, self.config_raw, key, uid, body["item_id"], target)
+            finally:
+                self.item_sync_lock.release()
+        else:
+            raise ValueError("正在同步或打开商品，请稍后再试，或右键选择系统浏览器")
+        return {}
 
     def sync_items(self, query, body):
         """从账号绑定的比特窗口个人主页读取在售商品与所需的闲鱼描述，写入商品资料库。

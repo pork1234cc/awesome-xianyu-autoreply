@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import queue
@@ -37,9 +38,11 @@ from goofish_bridge.lifecycle import configure_file_log
 from goofish_bridge.media import MediaError, prepare_image
 from goofish_bridge.messages import (
     CARD_SUMMARIES,
+    ITEM_SUMMARIES,
     from_history,
     from_push,
     is_order_id,
+    item_card_payload,
     profile_avatar,
     profile_nickname,
     session_item,
@@ -194,7 +197,8 @@ class Worker:
         self.recent_sends = [s for s in self.recent_sends if now - s[2] < ECHO_WINDOW_SECONDS]
         echo = text.rstrip("…. ")
         for index, (sent_cid, sent_text, _) in enumerate(self.recent_sends):
-            if sent_cid == cid and (sent_text == text or (echo and sent_text.startswith(echo))):
+            if sent_cid == cid and (sent_text == text or (echo and sent_text.startswith(echo))
+                                    or (sent_text == "[商品卡片]" and text in ITEM_SUMMARIES)):
                 del self.recent_sends[index]
                 return True
         return False
@@ -216,8 +220,8 @@ class Worker:
             await self.ingest(event)
             if event["message_type"] == "text_or_summary" and event.get("parse_state", "OK") == "OK" and event.get("cid"):
                 if own_reply:
-                    # 本人在 App 发的图片只有摘要，补拉历史取图片地址供聊天记录显示；本人的卡片不补拉。
-                    wanted = event["text"] == "[图片]"
+                    # 本人在 App 发的图片或宝贝只有摘要，补拉后再显示主图和商品详情。
+                    wanted = event["text"] == "[图片]" or event["text"] in ITEM_SUMMARIES
                 else:
                     wanted = (event.get("customer_uid") != self.uid
                               and (event.get("needs_history") or event["text"] in CARD_SUMMARIES | {"[图片]"}))
@@ -253,9 +257,10 @@ class Worker:
             await self.emit("notice", "补拉会话超过本轮 100 个上限，补拉未完整，请到闲鱼核对。", durable=True)
 
     async def _report_own_history(self, event):
-        """历史中本人发的文字或图片交给主进程补录，界面按一问一答显示；只补录不接管，卡片和系统消息不补录。"""
+        """补录本人的文字、图片和商品分享，不接管，也不把订单通知当成本人回复。"""
         if (event.get("customer_uid") != self.uid or event.get("parse_state") != "OK" or not event.get("cid")
-                or event.get("message_type") not in {"text", "image"} or event.get("source_time") is None):
+                or (event.get("message_type") not in {"text", "image"} and not event.get("item_card"))
+                or event.get("source_time") is None):
             return
         payload = {"cid": event["cid"], "source_message_id": event["source_message_id"],
                    "text": "[图片]" if event["message_type"] == "image" else event["text"],
@@ -263,6 +268,8 @@ class Worker:
         if event.get("image_url"):
             # 图片地址已由 messages._image_url 校验为单张闲鱼图片 CDN 地址。
             payload["image_url"] = event["image_url"]
+        if event.get("item_card"):
+            payload["item_card"] = event["item_card"]
         await self.emit("history_reply", payload, durable=True)
 
     async def read_history(self, cid, expected="", recovering=False):
@@ -404,7 +411,7 @@ class Worker:
                 raise ConnectionError("发送前监听连接不可用")
             cid, customer = normalize_id(task["cid"]), normalize_id(task["customer_uid"])
             kind = task.get("message_type", "text")
-            if customer == self.uid or kind not in {"text", "image"}:
+            if customer == self.uid or kind not in {"text", "image", "item"}:
                 raise ValueError("发送目标或正文不合法")
             if kind == "text" and (not task["text"].strip() or len(task["text"]) > MAX_REPLY_LENGTH):
                 raise ValueError("发送目标或正文不合法")
@@ -413,8 +420,9 @@ class Worker:
             guard.check()
             limiter.check("message.write")
             payload = {"contentType": 1, "text": {"text": task["text"]}}
-            content_type = 1
-            if kind == "image":
+            if kind == "item":
+                payload = item_card_payload(json.loads(task["item_card"]))
+            elif kind == "image":
                 async with self.http_lock:
                     uploaded = await asyncio.to_thread(prepare_image, self.config, self.session, task)
                 if task["expires_at"] <= time.time():
@@ -423,11 +431,12 @@ class Worker:
                 if self.client is None or self.client.reader.done():
                     raise ConnectionError("图片上传后监听连接不可用，未发送")
                 guard.check()
-                content_type = 2
                 payload = {"contentType": 2, "image": {"pics": [{"type": 0, **uploaded}]}}
-            frame = send_frame(task["request_id"], task["client_uuid"], cid, customer, self.uid, content_type, payload)
+            frame = send_frame(task["request_id"], task["client_uuid"], cid, customer, self.uid,
+                               payload["contentType"], payload)
             # 发送前登记，回显可能早于确认回包到达。
-            self.recent_sends.append((cid, "[图片]" if kind == "image" else task["text"], time.monotonic()))
+            echo = {"image": "[图片]", "item": "[商品卡片]"}.get(kind, task["text"])
+            self.recent_sends.append((cid, echo, time.monotonic()))
             attempted = True
             ack = await self.client.request(frame)
             code = ack.get("code")

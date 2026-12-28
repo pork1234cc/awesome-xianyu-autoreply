@@ -33,7 +33,7 @@ log = logging.getLogger("goofish_bridge")
 
 
 def send_frame(mid, client_uuid, cid, customer_uid, seller_uid, custom_type, payload):
-    """发送消息帧（sendByReceiverScope）：正文 payload 经 base64(JSON) 编码；custom_type 1 为文字，2 为图片。"""
+    """发送消息帧（sendByReceiverScope）：正文经 base64(JSON) 编码；1 为文字，2 为图片，7 为商品卡片。"""
     data = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     return {"lwp": "/r/MessageSend/sendByReceiverScope", "headers": {"mid": mid},
             "body": [{"uuid": client_uuid, "cid": f"{cid}@goofish", "conversationType": 1,

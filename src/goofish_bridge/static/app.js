@@ -624,7 +624,8 @@ async function chatAction(path, extra = {}) {
 
 // 闲鱼图片（客户图片与本人在 App 发的图片）只显示图片 CDN 地址（与 CSP 一致），点击在缩略图与原尺寸之间切换。
 // data-fetch 是右键复制、另存时取图片的本地接口（CSP 不允许页面直连 CDN），data-at 用于另存文件名。
-function messageBody(m) {
+function messageBody(m, chat) {
+  if (m.item_card) return shareCard(m.item_card, chat.account_key);
   // 早期版本未补到正文的卡片只存了摘要。
   if (m.text === "[卡片消息]") return "[卡片消息]（未取到正文，请到闲鱼查看）";
   if (m.image_source === "local" && m.image_ref) return outgoingThumb(m.image_ref, m.at);
@@ -635,7 +636,7 @@ function messageBody(m) {
 }
 
 // 订单卡片和方括号系统提示（如“[我已付款，等待你发货]”）居中显示，与买家消息区分。
-const isSystemMessage = (m) => m.role === "buyer" && !m.image_url
+const isSystemMessage = (m) => m.role === "buyer" && !m.image_url && !m.item_card
   && (m.message_type === "card" || /^\[[^\n]*\]$/.test((m.text || "").trim()));
 
 // 本地发送的图片：接口需令牌，不能直接作为 img 地址；带令牌取回后用 blob: 地址显示，按标识缓存。
@@ -728,7 +729,7 @@ async function saveChatImage(img) {
 
 $("transcript").addEventListener("contextmenu", (event) => {
   const bub = event.target.closest(".bub");
-  if (!bub) return;
+  if (!bub || event.defaultPrevented) return;
   event.preventDefault();
   const img = event.target.closest("img.chat-image");
   if (img) {
@@ -768,8 +769,8 @@ async function refreshTranscript() {
       const sys = isSystemMessage(m);
       return h("div", { class: `bubble ${sys ? "sys" : m.role}` },
         h("div", { class: "bcol" },
-          h("div", { class: "bub" }, messageBody(m)),
-          h("div", { class: "meta" }, fmtTime(m.at), " ",
+          h("div", { class: "bub" }, messageBody(m, chat)),
+          h("div", { class: m.item_card && m.state === "FAILED" ? "meta send-error" : "meta" }, fmtTime(m.at), " ",
             m.role === "buyer" ? decisionText(m.decision, m.detail)
               : m.source === "app" ? "闲鱼 App 人工回复"
                 : `${label("source", m.source)} · ${label("task", m.state)}${m.error ? ` · ${m.error}` : ""}`)));
@@ -777,6 +778,143 @@ async function refreshTranscript() {
     if (atBottom) box.scrollTop = box.scrollHeight;
   } catch (error) { setMessage(error.message, true); }
 }
+
+// 商品卡片只打开固定商品地址，不直接使用对方提供的跳转链接。
+async function openSharedItem(account, itemId, target = "bitbrowser") {
+  setMessage(target === "system" ? "正在打开系统浏览器…" : "正在打开比特窗口…");
+  try {
+    await api("/api/items/open", { account, item_id: itemId, target });
+    setMessage("");
+  } catch (error) { setMessage(error.message, true); }
+}
+
+function shareContent(item, inChat) {
+  const img = h("img", { alt: "", class: "hidden", referrerpolicy: "no-referrer" });
+  const empty = h("span");
+  const title = item.title || "商品 " + item.item_id;
+  showItemImage(img, empty, item);
+  return [
+    h("span", { class: "share-pic" }, img, empty),
+    h("span", { class: "share-info" },
+      h("span", { class: "share-name", title }, title),
+      h("span", { class: "share-line" },
+        item.price ? h("span", { class: "share-price" }, "¥" + item.price) : null,
+        h("span", { class: "muted" }, inChat ? "查看商品详情" : "ID " + item.item_id))),
+  ];
+}
+
+function shareCard(item, account) {
+  const id = item.item_id;
+  return h("button", {
+    type: "button", class: "share-card", title: "在当前店铺的比特窗口打开商品",
+    onclick: () => openSharedItem(account, id),
+    oncontextmenu: (event) => {
+      event.preventDefault();
+      openChatMenu(event, [
+        ["使用比特浏览器打开", () => openSharedItem(account, id)],
+        ["使用系统浏览器打开", () => openSharedItem(account, id, "system")],
+        ["复制商品链接", () => copyText("https://www.goofish.com/item?id=" + encodeURIComponent(id))],
+      ]);
+    },
+  }, ...shareContent(item, true));
+}
+
+// 选品时固定买家与账号。弹窗内只发送选中商品，输入框中的草稿和待发图片留在原处。
+let picker = null;
+function shareStatus(text, error = false) {
+  $("share-status").className = error ? "bad" : "muted";
+  $("share-status").textContent = text;
+}
+
+function renderShareItems() {
+  const current = picker;
+  if (!current || current.busy) return;
+  const query = $("share-search").value.trim().toLowerCase();
+  const matches = current.items.filter((item) => item.title.toLowerCase().includes(query) || item.item_id.includes(query));
+  shareStatus(matches.length ? "最近同步的在售商品 · " + matches.length + " 件"
+    : current.items.length ? "没有匹配的商品，请换个关键词" : "暂无在售商品，请先同步商品");
+  const list = $("share-list");
+  list.replaceChildren();
+  list.scrollTop = 0;
+  let offset = 0;
+  function more() {
+    const batch = matches.slice(offset, offset + 30);
+    for (const item of batch) {
+      list.append(h("div", { class: "share-row" }, ...shareContent(item, false),
+        h("button", { type: "button", class: "btn sm primary",
+          onclick: () => sendShareItem(current, item) }, "发送")));
+    }
+    offset += batch.length;
+    if (offset < matches.length) list.append(h("button", { type: "button", class: "link",
+      onclick: (event) => { event.currentTarget.remove(); more(); } }, "显示更多"));
+  }
+  more();
+}
+
+function shareBusy(current, busy) {
+  current.busy = busy;
+  $("share-sync").disabled = $("share-search").disabled = busy;
+  $("share-list").inert = busy;
+}
+
+async function loadShareItems(current, sync = false) {
+  if (!current || current.busy) return;
+  const key = current.chat.account_key;
+  shareBusy(current, true);
+  shareStatus(sync ? "正在同步本店在售商品…" : "正在读取商品…");
+  try {
+    if (sync) await api("/api/items/sync", { account_key: key });
+    if (current !== picker) return;
+    const { items } = await api("/api/share-items?account=" + encodeURIComponent(key));
+    if (current !== picker) return;
+    current.items = items;
+    shareBusy(current, false);
+    renderShareItems();
+    $("share-search").focus();
+  } catch (error) {
+    if (current !== picker) return;
+    shareBusy(current, false);
+    shareStatus(error.message, true);
+  }
+}
+
+async function sendShareItem(current, item) {
+  if (current !== picker || current.busy) return;
+  const chat = current.chat;
+  if (!state.current || chatKey(chat) !== chatKey(state.current)) {
+    shareStatus("会话已切换，请关闭后重新选择商品", true);
+    return;
+  }
+  shareBusy(current, true);
+  shareStatus("正在提交商品卡片…");
+  try {
+    await api("/api/reply-item", { account: chat.account_key, cid: chat.cid, customer: chat.customer_uid,
+                                   item_id: item.item_id });
+    if (current === picker) $("share-dialog").close();
+    setMessage("商品卡片已加入发送队列");
+  } catch (error) {
+    if (current !== picker) setMessage(error.message, true);
+    else { shareBusy(current, false); shareStatus(error.message, true); }
+    return;
+  }
+  await refreshChats();
+  refreshTranscript();
+}
+
+$("item-pick").addEventListener("click", () => {
+  const chat = state.current;
+  if (!chat || picker) return;
+  picker = { chat, items: [], busy: false };
+  $("share-to").textContent = (chat.account_name || chat.account_key) + " · 发给 " + chat.customer_name;
+  $("share-search").value = "";
+  $("share-list").replaceChildren();
+  $("share-dialog").showModal();
+  loadShareItems(picker);
+});
+$("share-dialog").addEventListener("close", () => { picker = null; });
+$("share-close").addEventListener("click", () => $("share-dialog").close());
+$("share-search").addEventListener("input", renderShareItems);
+$("share-sync").addEventListener("click", () => loadShareItems(picker, true));
 
 // 回车或“发送”按钮：有待发图片先发图片，再发文字；只有其一就只发其一。图片失败时保留文字不发。
 let replySending = false;

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import sqlite3
 import time
 from pathlib import Path
@@ -13,9 +12,11 @@ from uuid import uuid4
 from goofish_bridge import reply_rules
 from goofish_bridge.messages import (
     CARD_SUMMARIES,
+    PRICE,
     is_item_id,
     is_notice,
     is_order_id,
+    item_pic_url,
     order_role,
     order_stage,
     strip_markup,
@@ -46,8 +47,6 @@ ACCOUNT_STATE_LABELS = {"ONLINE": "在线", "STARTING": "启动中", "RECONNECTI
                         "RISK_PAUSED": "风控暂停", "STOPPED": "已停止"}
 # 本店头像与闲鱼昵称：查过超过该秒数，下次账号进程启动时重查（很少变，拉长以少调平台接口）。
 OWN_AVATAR_REFRESH_SECONDS = 30 * 86400
-# 商品资料价格：元，最多两位小数。
-PRICE = re.compile(r"\d{1,9}(\.\d{1,2})?")
 # AI 没答上时回复里的说法（提示词要求回答“我确认一下稍后回复您”，模型可能略改）。
 KB_UNANSWERED_MARKS = ("确认一下", "确认下", "稍后回复", "核实一下")
 # 一次整理最多交给 AI 的原始问答数，取最近的。
@@ -268,6 +267,13 @@ class Store:
         pic_columns = {row[1] for row in self.db.execute("PRAGMA table_info(item_pics)")}
         shipment_columns = {row[1] for row in self.db.execute("PRAGMA table_info(shipments)")}
         with self.db:
+            # 卡片快照独立于会话当前商品。旧消息只有会话商品 ID，不能据此把文字或订单变成商品卡片。
+            for table, fields in (("inbox_messages", inbox_columns), ("reply_tasks", reply_columns),
+                                  ("app_replies", app_reply_columns)):
+                if "item_card" not in fields:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN item_card TEXT NOT NULL DEFAULT ''")
+            if "listed" not in item_columns:
+                self.db.execute("ALTER TABLE item_notes ADD COLUMN listed INTEGER NOT NULL DEFAULT 0")
             # 商品同步地址和实际写入缓存的地址分开保存，下载失败仍可使用旧图并在下次重试。
             for column in ("sync_pic", "cached_url", "cache_version"):
                 if column not in pic_columns:
@@ -642,17 +648,19 @@ class Store:
         valid = all(event.get(k) for k in ("cid", "customer_uid", "source_message_id"))
         valid = valid and event.get("parse_state") == "OK"
         inbox_id = uuid4().hex
+        snapshot = json.dumps(event["item_card"], ensure_ascii=False) if valid and event.get("item_card") else ""
         with self.db:
             cursor = self.db.execute("""INSERT OR IGNORE INTO inbox_messages
             (id,account_key,account_uid,cid,customer_uid,source_message_id,source_time,received_at,
-             customer_name,text,message_type,parse_state,offline,item_id,image_url,order_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             customer_name,text,message_type,parse_state,offline,item_id,image_url,order_id,item_card)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
               (inbox_id, event["account_key"], event["account_uid"], event.get("cid", ""),
                event.get("customer_uid", ""), event.get("source_message_id") or None,
                source_time, event["received_at"], event.get("customer_name") or "昵称未知",
                event["text"], event["message_type"], "OK" if valid else "ERROR", int(event.get("offline", False)),
                event.get("item_id") or "", (event.get("image_url") or "") if valid else "",
-               event["order_id"] if valid and event["message_type"] == "card" and is_order_id(event.get("order_id")) else ""))
+               event["order_id"] if valid and event["message_type"] == "card" and is_order_id(event.get("order_id")) else "",
+               snapshot))
             if cursor.rowcount and valid and event.get("item_id"):
                 self._message_item_locked(event)
             if not cursor.rowcount:
@@ -670,7 +678,12 @@ class Store:
                                             (event["image_url"], existing["id"]))
                             self._queue_customer_image_locked(card_key, existing["id"], event["image_url"])
                         self._enrich_card_locked(existing, event, account)
-                        if valid and event.get("item_id") and existing["item_id"] in ("", "0", event["item_id"]):
+                        # 同一条推送的摘要可能只有会话原商品，完整卡片中的宝贝优先。
+                        confirmed = (snapshot and not existing["order_id"] and event["message_type"] == "card"
+                                     and existing["message_type"] in ("text_or_summary", "unsupported"))
+                        if snapshot and not existing["order_id"] and (confirmed or not existing["item_card"]):
+                            self.db.execute("UPDATE inbox_messages SET item_card=? WHERE id=?", (snapshot, existing["id"]))
+                        if valid and event.get("item_id") and (confirmed or existing["item_id"] in ("", "0", event["item_id"])):
                             if existing["item_id"] != event["item_id"]:
                                 self.db.execute("UPDATE inbox_messages SET item_id=? WHERE id=?",
                                                 (event["item_id"], existing["id"]))
@@ -1148,7 +1161,8 @@ class Store:
               (account_key,account_uid,cid,source_message_id,text,created_at) VALUES(?,?,?,?,?,?)""",
                                         (key, uid, cid, source_message_id, (text or "")[:reply_rules.MAX_REPLY_LENGTH], now)).rowcount)
 
-    def record_history_reply(self, key, uid, cid, source_message_id, text, source_time, now=None, image_url=""):
+    def record_history_reply(self, key, uid, cid, source_message_id, text, source_time, now=None, image_url="",
+                             item_card=None):
         """补拉历史中本人发的消息：只入库供聊天记录和 AI 上下文显示，不标人工优先；时间取消息时间以便与买家消息交替排序。
 
         图片带 image_url；实时推送已按摘要“[图片]”记下的同一条消息，在此补上图片地址。"""
@@ -1160,13 +1174,18 @@ class Store:
             if self.db.execute("""SELECT 1 FROM reply_tasks WHERE account_key=? AND account_uid=?
               AND server_message_id=?""", (key, uid, source_message_id)).fetchone():
                 return False
+            snapshot = json.dumps(item_card, ensure_ascii=False) if item_card else ""
+            if snapshot:
+                self.db.execute("""UPDATE app_replies SET item_card=?,text=? WHERE account_key=? AND account_uid=?
+                  AND cid=? AND source_message_id=? AND item_card=''""",
+                                (snapshot, text, key, uid, cid, source_message_id))
             if image_url:
                 self.db.execute("""UPDATE app_replies SET image_url=? WHERE account_key=? AND account_uid=?
                   AND source_message_id=? AND image_url=''""", (image_url, key, uid, source_message_id))
             return bool(self.db.execute("""INSERT OR IGNORE INTO app_replies
-              (account_key,account_uid,cid,source_message_id,text,created_at,image_url) VALUES(?,?,?,?,?,?,?)""",
+              (account_key,account_uid,cid,source_message_id,text,created_at,image_url,item_card) VALUES(?,?,?,?,?,?,?,?)""",
                                         (key, uid, cid, source_message_id, text[:reply_rules.MAX_REPLY_LENGTH], source_time,
-                                         image_url)).rowcount)
+                                         image_url, snapshot)).rowcount)
 
     def pause_chat(self, key, uid, cid, reason, now=None, seconds=None, forever=False):
         """界面手动暂停：彻底暂停该会话自动回复，默认 manual_pause_seconds；多次暂停取较晚的截止时间。
@@ -1517,13 +1536,13 @@ class Store:
         rows = self.db.execute(f"""
           SELECT * FROM (
             SELECT 'buyer' AS role, text, {_buyer_at()} AS at FROM inbox_messages
-              WHERE account_key=? AND account_uid=? AND cid=? AND parse_state='OK' AND NOT is_notice(text)
+              WHERE account_key=? AND account_uid=? AND cid=? AND parse_state='OK' AND item_card='' AND NOT is_notice(text)
             UNION ALL
             SELECT 'seller', text, created_at FROM reply_tasks
               WHERE account_key=? AND account_uid=? AND cid=? AND state='SERVER_ACCEPTED' AND message_type='text'
             UNION ALL
             SELECT 'seller', text, created_at FROM app_replies
-              WHERE account_key=? AND account_uid=? AND cid=? AND NOT is_notice(text))
+              WHERE account_key=? AND account_uid=? AND cid=? AND item_card='' AND NOT is_notice(text))
           WHERE at>=? ORDER BY at""", (key, uid, cid, key, uid, cid, key, uid, cid, since)).fetchall()
         return [{"role": row["role"], "text": row["text"]} for row in rows][-limit:] if limit else []
 
@@ -1554,7 +1573,7 @@ class Store:
                 if row["received_at"] < now - max_age:
                     self._log_auto_reply_locked(row, "skipped", "STALE", now=now)
                     continue
-                if is_notice(row["text"]):
+                if row["item_card"] or is_notice(row["text"]):
                     self._log_auto_reply_locked(row, "skipped", "SYSTEM_NOTICE", now=now)
                     continue
                 if chat in latest:
@@ -1592,7 +1611,7 @@ class Store:
                 return []
             key, uid, cid = inbox["account_key"], inbox["account_uid"], inbox["cid"]
             newer = self.db.execute("""SELECT 1 FROM inbox_messages WHERE account_key=? AND account_uid=?
-              AND cid=? AND customer_uid=? AND parse_state='OK' AND id<>? AND NOT is_notice(text)
+              AND cid=? AND customer_uid=? AND parse_state='OK' AND id<>? AND item_card='' AND NOT is_notice(text)
               AND (received_at>? OR (received_at=? AND rowid>(SELECT rowid FROM inbox_messages WHERE id=?)))
               LIMIT 1""", (key, uid, cid, inbox["customer_uid"], inbox_id, inbox["received_at"],
                            inbox["received_at"], inbox_id)).fetchone()
@@ -1749,18 +1768,66 @@ class Store:
           SELECT 'buyer' AS role, CASE WHEN i.message_type='card' THEN strip_markup(i.text) ELSE i.text END AS text,
                  {_buyer_at("i")} AS at, i.message_type, '' AS source, '' AS state,
                  '' AS error, COALESCE(l.decision,'') AS decision, COALESCE(l.detail,'') AS detail,
-                 i.image_url, '' AS image_source, '' AS image_ref
+                 i.image_url, '' AS image_source, '' AS image_ref, i.item_card
             FROM inbox_messages i LEFT JOIN auto_reply_log l ON l.inbox_message_id=i.id
             WHERE i.account_key=? AND i.account_uid=? AND i.cid=? AND i.customer_uid=? AND i.parse_state='OK'
           UNION ALL
-          SELECT 'seller', text, created_at, message_type, source, state, error, '', '', '', image_source, image_ref
+          SELECT 'seller', text, created_at, message_type, source, state, error, '', '', '', image_source, image_ref, item_card
             FROM reply_tasks WHERE account_key=? AND account_uid=? AND cid=? AND customer_uid=?
           UNION ALL
-          SELECT 'seller', text, created_at, CASE WHEN image_url<>'' THEN 'image' ELSE 'text' END, 'app', '', '', '',
-                 '', image_url, '', ''
-            FROM app_replies WHERE account_key=? AND account_uid=? AND cid=?
+          SELECT 'seller', text, created_at, CASE WHEN item_card<>'' THEN 'item' WHEN image_url<>'' THEN 'image'
+                 ELSE 'text' END, 'app', '', '', '', '', image_url, '', '', item_card
+            FROM app_replies a WHERE account_key=? AND account_uid=? AND cid=?
+              AND NOT EXISTS (SELECT 1 FROM reply_tasks t WHERE t.account_key=a.account_key
+                AND t.account_uid=a.account_uid AND t.server_message_id=a.source_message_id
+                AND t.cid=a.cid AND t.message_type='item')
           ORDER BY at""", (key, uid, cid, customer_uid, key, uid, cid, customer_uid, key, uid, cid)).fetchall()
-        return [dict(row) for row in rows][-limit:]
+        messages = [dict(row) for row in rows[-limit:]] if limit > 0 else []
+        cards = []
+        for message in messages:
+            snapshot = message.pop("item_card")
+            if snapshot:
+                message["item_card"] = json.loads(snapshot)
+                cards.append(message["item_card"])
+        # 商品缺少的字段按消息自己的 ID 一次补齐，不能用右侧当前会话的商品。
+        ids = sorted({card["item_id"] for card in cards})
+        if ids:
+            details = {r["id"]: r for r in self.db.execute(f"""
+                WITH wanted(id) AS (VALUES {','.join(['(?)'] * len(ids))})
+                SELECT id, COALESCE(NULLIF(n.title,''),p.title,'') AS title, n.price,
+                       p.pic_url AS pic,p.sync_pic,p.cache_version
+                FROM wanted LEFT JOIN item_notes n ON n.item_id=id LEFT JOIN item_pics p ON p.item_id=id""", ids)}
+            for card in cards:
+                detail = details[card["item_id"]]
+                for field in ("title", "price", "pic"):
+                    if not card.get(field) and detail[field]:
+                        card[field] = detail[field]
+                if not card.get("pic") or card["pic"] == detail["sync_pic"]:
+                    for field in ("sync_pic", "cache_version"):
+                        if detail[field]:
+                            card[field] = detail[field]
+        return messages
+
+    def share_items(self, key, item_id=None):
+        """只提供最近一次成功同步仍在售的本账号商品，排除手填资料及发货信息。"""
+        self.account(key)
+        rows = self.db.execute("""SELECT n.item_id,n.title,n.price,COALESCE(p.sync_pic,'') AS pic,
+          COALESCE(p.cache_version,'') AS cache_version FROM item_notes n LEFT JOIN item_pics p ON p.item_id=n.item_id
+          WHERE n.account_key=? AND n.listed=1 AND n.title<>'' AND n.price<>''
+            AND (? IS NULL OR n.item_id=?) ORDER BY n.updated_at DESC,n.item_id""", (key, item_id, item_id))
+        return [dict(row) for row in rows]
+
+    def enqueue_item_reply(self, key, cid, customer_uid, item_id, ttl=600, now=None):
+        if not is_item_id(item_id) or not item_id.strip("0"):
+            raise ValueError("商品 ID 无效")
+        items = self.share_items(key, item_id)
+        if not items:
+            raise ValueError("该账号的在售列表里没有此商品，请重新同步")
+        card = items[0]
+        card.pop("cache_version")
+        card["pic"] = item_pic_url(card["pic"])
+        return self._enqueue_local(key, cid, customer_uid, "[商品卡片] " + card["title"], ttl, now,
+                                   message_type="item", item_card=json.dumps(card, ensure_ascii=False))
 
     def enqueue_local_reply(self, key, cid, customer_uid, text, ttl=600, now=None):
         """本地界面人工回复：只允许回复已有可信买家消息的会话，入队后暂停该会话自动回复。"""
@@ -1782,7 +1849,7 @@ class Store:
           WHERE image_source='local' AND state IN ('QUEUED','DISPATCHING')""")}
 
     def _enqueue_local(self, key, cid, customer_uid, text, ttl, now, message_type="text", image_source="",
-                       image_ref=""):
+                       image_ref="", item_card=""):
         now = time.time() if now is None else now
         uid = self.account(key)["expected_uid"]
         with self.db:
@@ -1796,10 +1863,10 @@ class Store:
             task = uuid4().hex
             self.db.execute("""INSERT INTO reply_tasks
               (task_id,feishu_reply_message_id,event_id,account_key,account_uid,cid,customer_uid,text,
-               created_at,expires_at,state,card_key,source,message_type,image_source,image_ref)
-              VALUES(?,?,'',?,?,?,?,?,?,?,'QUEUED',?,'local',?,?,?)""",
+               created_at,expires_at,state,card_key,source,message_type,image_source,image_ref,item_card)
+              VALUES(?,?,'',?,?,?,?,?,?,?,'QUEUED',?,'local',?,?,?,?)""",
                             (task, f"local:{task}", key, uid, cid, customer_uid, text, now, now + ttl,
-                             card["card_key"] if card else None, message_type, image_source, image_ref))
+                             card["card_key"] if card else None, message_type, image_source, image_ref, item_card))
             self._manual_locked(key, uid, cid, "本地界面人工回复", now)
         return self.task(task)
 
@@ -1980,6 +2047,7 @@ class Store:
     def _upsert_item_note(self, item_id, account_key, title, price, notes, now):
         self.db.execute("""INSERT INTO item_notes(item_id,account_key,title,price,notes,updated_at)
           VALUES(?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET account_key=excluded.account_key,
+            listed=CASE WHEN account_key=excluded.account_key THEN listed ELSE 0 END,
             title=excluded.title,price=excluded.price,notes=excluded.notes,updated_at=excluded.updated_at""",
                         (item_id, account_key, title, price, notes, now))
 
@@ -1993,6 +2061,7 @@ class Store:
         image_versions = image_versions or {}
         added = updated = described = 0
         with self.db:
+            self.db.execute("UPDATE item_notes SET listed=0 WHERE account_key=? AND listed=1", (account_key,))
             existing = {r["item_id"]: r for r in self.db.execute(
                 "SELECT item_id,title,price,account_key,notes FROM item_notes")}
             for item in items:
@@ -2018,6 +2087,8 @@ class Store:
                     described += 1
                     self.db.execute("UPDATE item_notes SET description=?,description_at=? WHERE item_id=?",
                                     (descriptions[item.item_id], now, item.item_id))
+            self.db.executemany("UPDATE item_notes SET listed=1 WHERE item_id=? AND account_key=?",
+                                [(item.item_id, account_key) for item in items])
         return {"total": len(items), "added": added, "updated": updated, "described": described}
 
     def item_sync_state(self):
@@ -2097,7 +2168,7 @@ class Store:
                     AND created_at>? AND created_at<=?
                 UNION ALL
                 SELECT account_key,account_uid,cid,text,created_at FROM app_replies
-                  WHERE image_url='' AND text<>'[图片]' AND NOT is_notice(text) AND created_at>? AND created_at<=?) r
+                  WHERE image_url='' AND item_card='' AND text<>'[图片]' AND NOT is_notice(text) AND created_at>? AND created_at<=?) r
           ORDER BY r.at""", (since, until, since, until)).fetchall()
         answers: dict[str, list] = {}
         for row in replies:

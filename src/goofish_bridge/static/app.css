@@ -50,7 +50,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--canvas); color: var(--text); font-size: 14px; line-height: 1.5; }
 button, select, input, textarea { font: inherit; color: inherit; }
-.app svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.app svg, #share-close svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .btn { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--panel); cursor: pointer; white-space: nowrap; }
 a.btn { display: inline-flex; align-items: center; color: inherit; text-decoration: none; }
 .btn:hover { background: var(--hover); }
@@ -223,6 +223,36 @@ textarea.field { resize: vertical; }
 .composer textarea { display: block; width: 100%; border: none; background: none; resize: none; outline: none; line-height: 1.6; min-height: 60px; padding: 2px 2px 0; }
 .comp-foot { display: flex; align-items: center; gap: 6px; }
 .comp-foot [type="submit"] { margin-left: auto; }
+#item-pick { display: inline-flex; align-items: center; gap: 5px; height: 32px; }
+#item-pick svg { width: 17px; height: 17px; }
+
+/* 聊天中的商品分享与选品列表共用缩略图和标题。 */
+.share-card, .share-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.share-card { width: 276px; max-width: 100%; text-align: left; border: 0; padding: 0; color: inherit;
+  cursor: pointer; background: none; white-space: normal; }
+.share-card:hover .share-name { text-decoration: underline; }
+.bubble .meta.send-error { color: var(--bad); }
+.share-card:focus-visible { outline: 2px solid var(--info); outline-offset: 3px; border-radius: 6px; }
+.share-pic { display: grid; place-items: center; width: 68px; height: 68px; flex: none; border-radius: 8px;
+  overflow: hidden; background: var(--sunken); color: var(--muted); font-size: 12px; }
+.share-pic img { width: 100%; height: 100%; object-fit: cover; }
+.share-info { display: grid; gap: 4px; min-width: 0; flex: 1; line-height: 1.45; }
+.share-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.share-card .share-name { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.share-price { color: var(--bad); font-weight: 600; }
+.share-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.share-card .share-line { justify-content: space-between; }
+#share-dialog { width: min(560px, 92vw); }
+#share-dialog[open] { display: flex; flex-direction: column; gap: 12px; max-height: 85vh; }
+.share-head { display: flex; align-items: center; justify-content: space-between; }
+#share-to { margin-top: -8px; overflow-wrap: anywhere; }
+#share-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+#share-list:empty { display: none; }
+.share-row { padding: 10px 4px; border-top: 1px solid var(--line); }
+.share-row .share-pic { width: 56px; height: 56px; }
+.share-row .btn { flex: none; }
+#share-list > .link { display: block; margin: 8px auto; }
 
 /* 右侧订单与商品信息栏：分节不加边框，节间用分隔线 */
 .ctx { min-width: 0; min-height: 0; overflow-y: auto; background: var(--panel); border-radius: 12px; box-shadow: var(--shadow-panel); padding: 4px 16px; }

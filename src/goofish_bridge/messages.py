@@ -12,12 +12,15 @@ from urllib.parse import parse_qs, urlsplit
 from goofish_bridge.goofish_adapter import normalize_id
 
 UNSUPPORTED_TEXT = "收到暂不支持解析的消息，请到闲鱼查看。"
-CARD_SUMMARIES = frozenset({
-    "[宝贝]", "[商品]", "[宝贝链接]", "[商品链接]", "[商品卡片]", "[分享宝贝]",
+ITEM_SUMMARIES = frozenset({
+    "[宝贝]", "[商品]", "[宝贝链接]", "[商品链接]", "[商品卡片]", "[宝贝卡片]", "[分享宝贝]", "[分享商品]",
+})
+CARD_SUMMARIES = ITEM_SUMMARIES | frozenset({
     "[卡片消息]", "[订单消息]", "[系统消息]", "[系统通知]", "[交易消息]",
     "[我已拍下，待付款]", "[我已付款，等待你发货]", UNSUPPORTED_TEXT,
 })
 _NOTICE_PATTERN = re.compile(r"\[[^\[\]]{1,200}\]")
+PRICE = re.compile(r"\d{1,9}(\.\d{1,2})?")
 
 
 def is_notice(text):
@@ -245,6 +248,36 @@ def _valid_item(value):
     return value if is_item_id(value) and value.strip("0") else ""
 
 
+def _native_item(payload):
+    """商品卡片携带的是被分享的宝贝，允许与会话最初咨询的商品不同。"""
+    if payload.get("contentType") not in (7, 16, None):
+        return None
+    card = payload.get("itemCard")
+    item = card.get("item") if isinstance(card, dict) else None
+    if not isinstance(item, dict) or not (item_id := _valid_item(item.get("itemId"))):
+        return None
+    title = item.get("title")
+    price = str(item.get("price", "")).strip().lstrip("¥￥").strip()
+    return {"item_id": item_id, "title": strip_markup(title).strip()[:200] if isinstance(title, str) else "",
+            "price": price if PRICE.fullmatch(price) else "", "pic": item_pic_url(item.get("mainPic"))}
+
+
+def _shared_snapshot(event):
+    return {"item_id": event["item_id"], "title": event.get("item_title", ""),
+            "pic": event.get("item_pic", ""), "price": ""}
+
+
+def item_card_payload(card):
+    """只组装网页版发送宝贝使用的公开字段，不发送本地商品资料和发货说明。"""
+    if (not isinstance(card, dict) or not is_item_id(card.get("item_id")) or not card["item_id"].strip("0")
+            or not isinstance(card.get("title"), str) or not card["title"].strip()
+            or not isinstance(card.get("price"), str) or not PRICE.fullmatch(card["price"])):
+        raise ValueError("商品卡片信息不完整，请重新同步商品")
+    item = {"itemId": card["item_id"], "title": card["title"], "mainPic": item_pic_url(card.get("pic")),
+            "price": "¥" + card["price"]}
+    return {"contentType": 7, "itemCard": {"itemTip": "我想要", "item": item}}
+
+
 _ITEM_LINK = re.compile(
     r"(?<![\w./])(?:https?://(?:www\.)?goofish\.com/item/?|fleamarket://item(?:_detail)?/?)\?[^\s<>\"'，。！？）】]+",
     re.IGNORECASE,
@@ -456,7 +489,9 @@ def from_push(decoded, key, uid):
                   "text_or_summary")
     summary = ext.get("reminderContent", "")
     if isinstance(summary, str) and (not summary.strip() or summary in CARD_SUMMARIES):
-        item["text"] = _notice_text(ext) or item["text"]
+        # 分享摘要里的 searchableContent 可能是商品标题，不当作买家输入或订单状态。
+        if summary not in ITEM_SUMMARIES:
+            item["text"] = _notice_text(ext) or item["text"]
         item["needs_history"] = True
     elif is_notice(summary) and order_stage(summary):
         item["needs_history"] = True
@@ -464,6 +499,8 @@ def from_push(decoded, key, uid):
         item["parse_state"] = "ERROR"
         item["text"] = "消息发送者字段不一致，请到闲鱼核对。"
     _message_item(item, ext)
+    if item["item_id"] and isinstance(summary, str) and summary in ITEM_SUMMARIES:
+        item.update(item_card=_shared_snapshot(item), item_shared=True)
     return item
 
 
@@ -502,6 +539,13 @@ def from_history(model, key, uid, offline=True):
     event = _event(key, uid, message.get("cid", ""), ext.get("senderUserId", ""),
                    message.get("messageId"), message.get("createAt"), text,
                    ext.get("reminderTitle", ""), kind, offline)
+    if isinstance(payload, dict) and event["parse_state"] == "OK":
+        card = _native_item(payload)
+        if card:
+            event.update(item_card=card, message_type="card", text="[商品卡片] " + (card["title"] or card["item_id"]))
+            # 可用来显示商品，不能据此确定订单的发货商品。
+            event.update(item_id=card["item_id"], item_shared=True, item_title=card["title"], item_pic=card["pic"])
+            return event
     _message_item(event, ext, payload if isinstance(payload, dict) else None)
     if image_url and event["parse_state"] == "OK":
         event["image_url"] = image_url
@@ -510,4 +554,13 @@ def from_history(model, key, uid, offline=True):
         order_id = _order_id(payload, ext)
         if order_id:
             event["order_id"] = order_id
+            return event
+    # 旧版分享卡片用 dxCard 或 cardData 表达，普通文字直链仍按文字显示。
+    if kind in ("card", "unsupported") and event.get("item_id") and not order_stage(text) and not order_role(text):
+        summary = ext.get("reminderContent")
+        explicit = isinstance(summary, str) and summary in ITEM_SUMMARIES
+        legacy = (event.get("item_shared") and (event.get("item_title") or event.get("item_pic"))
+                  and isinstance(payload, dict) and payload.get("contentType") not in (14, 26, 28))
+        if explicit or legacy:
+            event.update(item_card=_shared_snapshot(event), item_shared=True)
     return event
