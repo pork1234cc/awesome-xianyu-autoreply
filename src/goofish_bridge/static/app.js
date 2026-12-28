@@ -2675,10 +2675,10 @@ $("feishu-form").addEventListener("submit", async (event) => {
   } catch (error) { footNote(form, error.message, "bad"); }
 });
 
-// 飞书建表与待发布列表分开。店铺选择和预演都不改变当前会话。
+// 飞书建表与待发布列表分开。在商品发布页选择店铺不改变当前会话。
 const products = {
-  info: {}, timer: null, request: 0, keys: [], windows: {}, rows: [], plan: null, page: 0,
-  reading: false, error: "", generation: 0, settingsVersion: 0, debounce: null,
+  info: {}, timer: null, request: 0, keys: [], windows: {}, rows: [], page: 0,
+  reading: false, error: "", generation: 0, debounce: null,
 };
 
 function renderProductTable() {
@@ -2721,7 +2721,7 @@ $("products-open").onclick = async () => {
   catch (error) { $("products-error").textContent = error.message; }
 };
 
-function productRow(list, { fields: f, issues }, task) {
+function productRow(list, { fields: f, issues }) {
   const title = f.商品名称 || f.宝贝描述 || "未填写商品名称";
   const toggle = h("button", { type: "button", "aria-expanded": "false", title }, title);
   const detail = h("div", { class: "product-detail" });
@@ -2733,18 +2733,17 @@ function productRow(list, { fields: f, issues }, task) {
   }
   const extra = h("tr", { class: "hidden" }, h("td", { colspan: 7, class: "product-extra" }, detail));
   const cell = value => h("td", { title: value }, value || "—");
-  const status = task ? "第 " + task.position + " 件" : issues.length ? "待检查" : "待发布";
+  const status = issues.length ? "待检查" : "待发布";
   const row = h("tr", { class: "product-row", onclick: () => {
     toggle.setAttribute("aria-expanded", String(!extra.classList.toggle("hidden")));
   } }, cell(f.比特窗口序号), h("td", {}, toggle),
-    cell(task ? "第 " + task.batch + " 批" : f.分类), cell(task ? "+" + task.offset + " 秒" : f.规格),
-    cell(f.价格 ? "¥" + f.价格 : ""), cell(f.库存),
+    cell(f.分类), cell(f.规格), cell(f.价格 ? "¥" + f.价格 : ""), cell(f.库存),
     h("td", {}, h("span", { class: "state " + (issues.length ? "warn" : "ok") }, status)));
   list.append(row, extra);
 }
 
 function renderProducts() {
-  const { keys, windows, reading, rows, plan, error } = products;
+  const { keys, windows, reading, rows, error } = products;
   const list = $("products-list");
   list.replaceChildren();
   const shops = keys.map(key => accountName(key) + (windows[key] ? " · 窗口 " + windows[key] : ""));
@@ -2752,21 +2751,14 @@ function renderProducts() {
   $("publish-shop").textContent = shops.length > 1 ? "已选 " + shops.length + " 家店铺" : shops[0] || "请在左侧选择店铺";
   $("products-read").disabled = reading || !keys.length;
   $("products-read").textContent = reading ? "读取中…" : "刷新";
-  $("products-plan").disabled = reading || !keys.length || !!error || (!plan && !rows.length);
-  $("products-plan").textContent = plan ? "返回待发布" : "预演队列";
-  $("products-title").textContent = plan ? "队列预演" : "待发布";
-  $("products-category").textContent = plan ? "并发批次" : "类目";
-  $("products-spec").textContent = plan ? "批内间隔累计" : "规格";
-  $("products-status").textContent = plan ? "店内顺序" : "状态";
   $("products-pager").classList.add("hidden");
   const warnings = rows.filter(row => row.issues.length).length;
-  const count = plan ? plan.length : rows.length;
-  const summary = plan ? `${plan.at(-1)?.batch || 0} 批 · ${count} 件` + (warnings ? ` · 跳过 ${warnings} 件待检查` : "")
-    : "共 " + count + " 件" + (warnings ? " · " + warnings + " 件待检查" : "");
+  const count = rows.length;
+  const summary = `共 ${count} 件` + (warnings ? ` · ${warnings} 件待检查` : "");
   $("products-count").textContent = reading || error || !keys.length ? "" : summary;
   if (!count) {
     const message = error || (reading ? "正在从飞书读取商品…" : !keys.length ? "点击左侧店铺查看商品，勾选可多选。"
-      : plan && rows.length ? "没有通过检查的商品，请返回待发布列表展开查看原因。" : "没有待发布的商品");
+      : "没有待发布的商品");
     const cell = h("td", { colspan: 7, class: "product-empty" }, h("span", { class: error ? "error" : "" }, message));
     if (error) {
       const windowsError = /比特|监控窗口/.test(error);
@@ -2782,8 +2774,7 @@ function renderProducts() {
   const size = Number($("products-size").value), pages = Math.ceil(count / size);
   products.page = Math.max(0, Math.min(products.page, pages - 1));
   for (let i = products.page * size; i < Math.min(count, (products.page + 1) * size); i++) {
-    const task = plan?.[i];
-    productRow(list, rows[task?.index ?? i], task);
+    productRow(list, rows[i]);
   }
   $("products-pager").classList.remove("hidden");
   $("products-page").textContent = `第 ${products.page + 1} / ${pages} 页`;
@@ -2795,7 +2786,7 @@ function renderProducts() {
 function resetProducts(reading = false) {
   clearTimeout(products.debounce);
   products.generation++;
-  Object.assign(products, { reading, rows: [], windows: {}, error: "", plan: null, page: 0 });
+  Object.assign(products, { reading, rows: [], windows: {}, error: "", page: 0 });
   renderProducts();
 }
 
@@ -2806,20 +2797,18 @@ function selectProductAccounts(keys) {
   renderRail(state.status);
   if (!keys.length) return;
   // 连续勾选时合并读取，旧请求即使晚到也不能替换新店铺的商品。
-  products.debounce = setTimeout(() => readProducts(), 220);
+  products.debounce = setTimeout(readProducts, 220);
 }
 
-async function readProducts(settings) {
+async function readProducts() {
   resetProducts(!!products.keys.length);
   if (!products.keys.length) return;
   const generation = products.generation;
-  const version = products.settingsVersion;
   try {
-    const result = await api("/api/feishu/products/preview", { account_keys: products.keys, settings });
+    const result = await api("/api/feishu/products/preview", { account_keys: products.keys });
     if (generation !== products.generation) return;
     products.rows = result.rows;
     products.windows = result.windows;
-    if (version === products.settingsVersion) products.plan = result.plan || null;
   } catch (error) {
     if (generation !== products.generation) return;
     products.error = error.message;
@@ -2839,12 +2828,6 @@ function publishSettings() {
   return settings;
 }
 
-function showPendingProducts() {
-  products.plan = null;
-  products.page = 0;
-  renderProducts();
-}
-
 for (const key of ["quantity", "interval", "parallel", "headless"]) {
   const input = $("publish-" + key);
   if (key !== "headless") input.max = String(Number.MAX_SAFE_INTEGER);
@@ -2852,17 +2835,10 @@ for (const key of ["quantity", "interval", "parallel", "headless"]) {
   input.onchange = () => {
     const settings = publishSettings();
     if (settings) savePref("publishSettings", settings);
-    products.settingsVersion++;
-    if (products.plan) showPendingProducts();
   };
 }
-$("products-plan").onclick = () => {
-  if (products.plan) return showPendingProducts();
-  const settings = publishSettings();
-  if (settings) readProducts(settings);
-};
 $("publish-chat").onclick = () => { switchTab("chats"); refreshTab(); };
-$("products-read").onclick = () => readProducts(products.plan ? publishSettings() : undefined);
+$("products-read").onclick = readProducts;
 if (PAGE_SIZES.includes(prefs.productPageSize)) $("products-size").value = String(prefs.productPageSize);
 $("products-size").onchange = () => {
   savePref("productPageSize", Number($("products-size").value));

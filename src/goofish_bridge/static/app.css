@@ -495,7 +495,6 @@ textarea.field { resize: vertical; }
 .publish-pick { display: flex; align-items: center; gap: 4px; flex: none; }
 .publish-pick input { cursor: pointer; width: 15px; height: 15px; flex: none; accent-color: var(--brand-mark); }
 .publish-pick .acc { flex: 1; min-width: 52px; padding: 0 6px; }
-#products-plan { margin-left: auto; }
 #products-error:not(:empty) { margin: 0 16px 14px; padding: 10px 12px; color: var(--bad); background: var(--bad-soft); border-radius: 8px; overflow-wrap: anywhere; }
 #tab-products .page-in { min-height: 100%; max-width: none; padding: 12px 14px 14px; gap: 10px; }
 .publish-head { display: flex; align-items: center; gap: 16px; margin: 0 16px; border-bottom: 1px solid var(--line); }

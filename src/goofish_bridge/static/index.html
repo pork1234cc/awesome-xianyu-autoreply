@@ -253,18 +253,17 @@
             <label>每店数量<input class="field" type="number" id="publish-quantity" min="1" value="1" required></label>
             <label>每店间隔（秒）<input class="field" type="number" id="publish-interval" min="0" value="30" required></label>
             <label>并发窗口<input class="field" type="number" id="publish-parallel" min="1" value="3" required></label>
-            <label class="switch" title="仅保存偏好，预演时不会打开比特窗口"><input type="checkbox" id="publish-headless">无头模式</label>
-            <button type="button" class="btn primary" id="products-plan" disabled>预演队列</button>
+            <label class="switch" title="仅保存本机偏好"><input type="checkbox" id="publish-headless">无头模式</label>
           </div>
         </div>
         <div class="panel publish-pending">
           <div class="panel-head">
-            <h2 id="products-title">待发布</h2><span id="products-count" class="muted" role="status"></span>
+            <h2>待发布</h2><span id="products-count" class="muted" role="status"></span>
             <button type="button" class="btn sm" id="products-read">刷新</button>
           </div>
           <div class="tbl-wrap">
             <table class="table" aria-label="待发布商品">
-              <thead><tr><th>窗口</th><th>标题</th><th id="products-category">类目</th><th id="products-spec">规格</th><th>价格</th><th>库存</th><th id="products-status">状态</th></tr></thead>
+              <thead><tr><th>窗口</th><th>标题</th><th>类目</th><th>规格</th><th>价格</th><th>库存</th><th>状态</th></tr></thead>
               <tbody id="products-list"></tbody>
             </table>
           </div>
@@ -604,10 +603,9 @@
                   <h3 class="group-title">商品发布</h3>
                   <ul>
                     <li>在<b>系统设置 → 飞书推送</b>底部打开「商品发布」表。每行填一件商品，<b>比特窗口序号</b>填对应店铺的数字序号。旧表可点<b>检查并补齐</b>添加缺列。</li>
-                    <li>宝贝图片按顺序添加，首张为主图。宝贝所在地填可搜索的地点，服务可留空，两种发货时限只能选一个。预演不核验店铺的实际服务权限。</li>
+                    <li>宝贝图片按顺序添加，首张为主图。宝贝所在地填可搜索的地点，服务可留空，两种发货时限只能选一个。店铺的实际服务权限需在闲鱼核实。</li>
                     <li>进入<b>商品发布</b>，点左侧店铺单选，勾选可多选。列表只显示所选窗口中发布状态为空或待发布的商品，旧表没有状态列也能读取。修改飞书后点<b>刷新</b>，展开商品查看详情和待检查原因。</li>
-                    <li>设置每店数量、间隔和并发窗口数，点<b>预演队列</b>。按勾选顺序分批，同批店铺并行，每店按飞书返回顺序逐件排列，跳过待检查商品。每批从零秒计时，间隔不含实际操作耗时。</li>
-                    <li>预演不会打开比特窗口、提交到闲鱼或回写飞书。无头模式只保存偏好。点<b>返回会话</b>可继续之前的聊天。</li>
+                    <li>发布设置只保存在本机，不影响列表。查看商品不会提交到闲鱼或回写飞书。点<b>返回会话</b>可继续之前的聊天。</li>
                   </ul>
                 </section>
                 <section class="group">
