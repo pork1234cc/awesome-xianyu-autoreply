@@ -998,7 +998,7 @@ class Store:
     def sync_positions(self, key):
         return [dict(r) for r in self.db.execute("SELECT * FROM sync_state WHERE account_key=?", (key,))]
 
-    def sync_result(self, key, uid, cid, complete, gap):
+    def sync_result(self, key, uid, cid, complete, gap, checkpoint=None):
         account = self.account(key)
         with self.db:
             self.db.execute("""INSERT INTO sync_state(account_key,account_uid,cid,watermark,complete,gap)
@@ -1006,8 +1006,9 @@ class Store:
               DO UPDATE SET complete=excluded.complete,gap=excluded.gap""",
                             (key, uid, cid, account["monitor_start"], int(complete), gap))
             if complete:
-                self.db.execute("UPDATE sync_state SET checkpoint=watermark WHERE account_key=? AND account_uid=? AND cid=?",
-                                (key, uid, cid))
+                # 同一会话可能已有更新的实时推送入库，检查点只到本次完整历史覆盖的位置。
+                self.db.execute("""UPDATE sync_state SET checkpoint=MAX(checkpoint,MIN(watermark,COALESCE(?,watermark)))
+                  WHERE account_key=? AND account_uid=? AND cid=?""", (checkpoint, key, uid, cid))
             if gap:
                 logging.getLogger("goofish_bridge").warning(
                     "账号 %s 历史同步未完整：%s", account["name"], gap)
@@ -1814,9 +1815,10 @@ class Store:
           SELECT 'seller', text, created_at, CASE WHEN item_card<>'' THEN 'item' WHEN image_url<>'' THEN 'image'
                  ELSE 'text' END, 'app', '', '', '', '', image_url, '', '', item_card
             FROM app_replies a WHERE account_key=? AND account_uid=? AND cid=?
+              -- 历史或回推可能先于发送确认到达，确认后同一服务端消息仅显示发送任务。
               AND NOT EXISTS (SELECT 1 FROM reply_tasks t WHERE t.account_key=a.account_key
                 AND t.account_uid=a.account_uid AND t.server_message_id=a.source_message_id
-                AND t.cid=a.cid AND t.message_type='item')
+                AND t.cid=a.cid)
           ORDER BY at""", (key, uid, cid, customer_uid, key, uid, cid, customer_uid, key, uid, cid)).fetchall()
         messages = [dict(row) for row in rows[-limit:]] if limit > 0 else []
         cards = []

@@ -79,9 +79,11 @@ def retry_delay(round_index):
     return AUTH_RETRY_DELAYS[min(round_index, len(AUTH_RETRY_DELAYS) - 1)]
 # 本程序发出的消息若被服务端回推，在该时间窗内按“会话+正文”识别为回显，不视为本人人工回复。
 ECHO_WINDOW_SECONDS = 120
-# 启动补拉：会话列表每页条数；每次最多补拉的会话数（内置参数 recovery.catchup_max_chats 未写时的默认值）。
+# 启动与重连补拉的会话列表每页条数及每轮会话数上限。
 CATCHUP_PAGE_SIZE = 50
 CATCHUP_MAX_CHATS = 200
+# 从上次连接最后收到数据的时间再往前查 30 分钟，覆盖掉线前未及时同步的消息。
+RECONNECT_OVERLAP_SECONDS = 30 * 60
 # 单个会话补拉历史：最多翻页数（每页 20 条）与总限时秒数。
 HISTORY_MAX_PAGES = 10
 HISTORY_TIMEOUT = 60
@@ -144,6 +146,7 @@ class Worker:
         self.consigning = None
         self.pending_history = {}
         self.catchup_queue, self.catchup_stats = [], {}
+        self.reconnect_since = initial.get("reconnect_since")
         self.positions = {r["cid"]: r["watermark"] for r in initial["positions"]}
         # monitor_start 为会话下限（同步天数），决定补拉哪些会话；message_floor 为会话内补拉的最早时间（保留天数）。
         self.monitor_start = initial["monitor_start"]
@@ -277,7 +280,12 @@ class Worker:
 
     async def read_history(self, cid, expected="", recovering=False):
         positions = self.checkpoints if recovering else self.positions
-        since = max(positions.get(cid, self.message_floor), self.message_floor) - 2
+        start = positions.get(cid, self.message_floor)
+        if recovering and self.reconnect_since is not None:
+            start = min(start, self.reconnect_since)
+        since = max(start, self.message_floor) - 2
+        checkpoint = self.checkpoints.get(cid, self.message_floor)
+        newest = checkpoint
         cursor, seen, complete = 9007199254740991, set(), False
         matched = not expected
         reason = "历史达到页数上限"
@@ -302,6 +310,8 @@ class Worker:
                             matched = True
                         if event["source_time"] is not None:
                             oldest = min(oldest, event["source_time"])
+                            if event["cid"] == cid and event["parse_state"] == "OK":
+                                newest = max(newest, event["source_time"])
                         if (event["source_time"] is None or event["source_time"] >= since
                                 or event["source_message_id"] == expected):
                             await self.ingest(event)
@@ -319,66 +329,96 @@ class Worker:
             reason = "历史补拉超时"
         if not matched:
             complete, reason = False, "轻量通知对应正文未补齐"
-        await self.emit("sync", {"cid": cid, "complete": complete, "gap": reason}, durable=True)
+        # 实时补正文只查了最新几条时，不能据此确认之前的缺口已经补齐。
+        if complete and not recovering and since > checkpoint:
+            return True
+        result = {"cid": cid, "complete": complete, "gap": reason}
         if complete:
-            self.checkpoints[cid] = self.positions.get(cid, self.message_floor)
+            # 翻页过程中可能又收到推送，最新收到时间不等于本次历史实际覆盖的时间。
+            result["checkpoint"] = newest
+        await self.emit("sync", result, durable=True)
+        if complete:
+            self.checkpoints[cid] = newest
         return complete
 
-    async def _list_chats(self, limit):
-        """按会话列表从新到旧翻页，翻到同步起点之前即停：返回 ({cid: 最后活跃秒}, 未取全原因)。"""
-        found, cursor, seen, retries = {}, 9007199254740991, set(), 0
+    async def _list_chats(self, limit, found):
+        """从新到旧翻页，将每页会话及时写进 found，返回未取全的原因。"""
+        cursor, seen, retries = 9007199254740991, set(), 0
         while True:
             await asyncio.sleep(max(0, 1 - (time.monotonic() - self.last_history_request)))
             self.last_history_request = time.monotonic()
-            response = await self.client.request(conversation_frame(generate_mid(), cursor, CATCHUP_PAGE_SIZE))
+            try:
+                response = await self.client.request(conversation_frame(generate_mid(), cursor, CATCHUP_PAGE_SIZE))
+            except TimeoutError:
+                return "会话列表查询超时"
             body = response.get("body") if isinstance(response.get("body"), dict) else {}
             if body.get("code") == FLOW_CONTROL_CODE:
                 if retries >= 2:
-                    return found, "会话列表被流控"
+                    return "会话列表被流控"
                 retries += 1
                 await asyncio.sleep(FLOW_CONTROL_BACKOFF * retries)
                 continue
             if response.get("code") != 200:
-                return found, f"会话列表被拒绝（代码 {response.get('code')}）"
+                return f"会话列表被拒绝（代码 {response.get('code')}）"
             entries = conversation_entries(body)
             if entries is None:
-                return found, "会话列表结构未知"
+                return "会话列表结构未知"
             retries = 0
             for cid, modified in entries:
                 found[cid] = max(found.get(cid, 0), modified)
             if (not body.get("hasMore") or any(modified < self.monitor_start for _, modified in entries)
                     or sum(modified >= self.monitor_start for modified in found.values()) > limit):
-                return found, ""
+                return ""
             cursor = body.get("nextCursor")
             if not isinstance(cursor, (str, int)) or cursor in seen:
-                return found, "会话列表游标异常"
+                return "会话列表游标异常"
             seen.add(cursor)
 
     async def catchup(self):
         """发现需补拉的会话并排入后台队列，主循环空闲时逐个补拉，不阻塞实时消息的补正文。
 
-        会话列表接口可翻到全部会话（session.sync 实测只给 10 个）；最后活跃时间不晚于
-        同步起点或该会话已同步位置的跳过。列表未取全时退回复查全部已知会话。"""
-        self.catchup_queue, self.catchup_stats = [], {}
+        会话列表可翻页，session.sync 实测只给 10 个。重连时复查断线前后活跃的会话，
+        即使列表时间还停在上次检查点。列表未取全时退回复查全部已知会话。"""
         limit = int((self.config.raw.get("recovery") or {}).get("catchup_max_chats", CATCHUP_MAX_CHATS))
-        found, gap = await self._list_chats(limit)
+        found, raw = {}, {}
+        list_gap, session_gap = "会话列表查询超时", ""
+        try:
+            async with asyncio.timeout(60):
+                list_gap = await self._list_chats(limit, found)
+                # session.sync 另含系统与官方通知会话。补充接口超时也要保留已发现的会话。
+                async with self.http_lock:
+                    raw = await asyncio.to_thread(call, self.session,
+                        api="mtop.taobao.idlemessage.pc.session.sync", data={"fetchNum": 50}, version="3.0")
+        except (TimeoutError, requests.Timeout):
+            session_gap = "补拉会话发现超时"
         listed = len(found)
-        # session.sync 另含系统与官方通知会话，作为补充；没有时间的按需要补拉处理。
-        async with self.http_lock:
-            raw = await asyncio.to_thread(call, self.session,
-                api="mtop.taobao.idlemessage.pc.session.sync", data={"fetchNum": 50}, version="3.0")
         now = time.time()
         for item in (raw.get("data") or {}).get("sessions") or []:
             cid = (item.get("session") or {}).get("sessionId")
             ts = ((item.get("message") or {}).get("summary") or {}).get("ts")
             if cid:
-                found.setdefault(normalize_id(str(cid)), ts / 1000 if isinstance(ts, (int, float)) else now)
-        if gap:
-            for cid in self.positions:
+                cid = normalize_id(str(cid))
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+                    found[cid] = max(found.get(cid, 0), ts / 1000)
+                else:
+                    found.setdefault(cid, now)
+        # 读历史时又断线，下一轮列表可能暂时缺少上次已发现的新会话。
+        unfinished = set(self.catchup_queue)
+        for cid in self.catchup_queue:
+            found.setdefault(cid, now)
+        for cid, at in self.positions.items():
+            if list_gap:
                 found.setdefault(cid, now)
-        due = sorted((cid for cid, modified in found.items()
-                      if modified > max(self.checkpoints.get(cid, 0), self.monitor_start)),
-                     key=found.get, reverse=True)
+            if self.reconnect_since is not None and at > self.monitor_start:
+                found[cid] = max(found.get(cid, 0), at)
+        due = []
+        for cid, modified in found.items():
+            recent = self.reconnect_since is not None and modified >= self.reconnect_since
+            changed = modified > self.checkpoints.get(cid, 0)
+            if cid in unfinished or (modified > self.monitor_start and (recent or changed)):
+                due.append(cid)
+        due.sort(key=found.get, reverse=True)
+        gap = list_gap or session_gap
         if len(due) > limit:
             gap = gap or f"待补会话 {len(due)} 个超过上限 {limit} 个"
         self.catchup_queue = due[:limit]
@@ -392,13 +432,14 @@ class Worker:
     async def _catchup_finished(self):
         """补拉队列跑完：全部补齐只记账号日志；有缺口才发提示（主进程只写日志，不推飞书）。"""
         stats = self.catchup_stats
+        phase = "重连" if self.reconnect_since is not None else "启动"
         missing = stats["total"] - stats["complete"]
         if stats["gap"] or missing:
             reason = "；".join(filter(None, [stats["gap"], f"{missing} 个会话未补全" if missing else ""]))
-            await self.emit("notice", f"启动补拉完成 {stats['complete']}/{stats['total']} 个会话，"
+            await self.emit("notice", f"{phase}补拉完成 {stats['complete']}/{stats['total']} 个会话，"
                                       f"{reason}，请到闲鱼核对。", durable=True)
         else:
-            logging.getLogger("goofish_bridge").info("账号 %s 启动补拉完成 %s 个会话", self.key, stats["total"])
+            logging.getLogger("goofish_bridge").info("账号 %s %s补拉完成 %s 个会话", self.key, phase, stats["total"])
 
     async def send(self, task):
         state, server_id, error = "FAILED", "", ""
@@ -628,11 +669,7 @@ class Worker:
                         await self.emit("state", {"state": "ONLINE"})
                         self.online_since = time.monotonic()
                         attempt = 0
-                        try:
-                            async with asyncio.timeout(60):
-                                await self.until_stopped(self.catchup())
-                        except TimeoutError:
-                            await self.emit("notice", "补拉会话发现达到 60 秒上限，请到闲鱼核对缺口。", durable=True)
+                        await self.until_stopped(self.catchup())
                         while not self.stop.is_set():
                             if self.manual_pause:
                                 while not self.stop.is_set():
@@ -653,18 +690,23 @@ class Worker:
                                 raise RuntimeError("账号命令通道已停止")
                             if self.pending_history:
                                 cid, expected = self.pending_history.popitem()
-                                await self.until_stopped(self.read_history(cid, expected))
+                                if cid not in self.catchup_queue:
+                                    await self.until_stopped(self.read_history(cid, expected))
+                                    continue
+                                # 同一会话只查一次。用完整检查点补到断线前，不能让新摘要先推进检查点。
                             elif self.catchup_queue:
-                                # 启动补拉在实时补正文之后、逐个进行；会话之间留 1 秒并照常收推送。
-                                cid = self.catchup_queue.pop(0)
-                                if await self.until_stopped(self.read_history(cid, recovering=True)):
-                                    self.catchup_stats["complete"] += 1
-                                if self.catchup_queue:
-                                    await client.observe(1)
-                                elif not self.stop.is_set():
-                                    await self._catchup_finished()
+                                cid, expected = self.catchup_queue[0], ""
                             else:
                                 await client.observe(0.5)
+                                continue
+                            if await self.until_stopped(self.read_history(cid, expected, recovering=True)):
+                                self.catchup_stats["complete"] += 1
+                            # 请求返回后再出队，连接中断时留给下一轮重试。
+                            self.catchup_queue.remove(cid)
+                            if self.catchup_queue:
+                                await client.observe(1)
+                            elif not self.stop.is_set():
+                                await self._catchup_finished()
                 except AuthRequiredError as exc:
                     # 上次上线后稳定满 AUTH_RECOVERY_WINDOW 才从头计间隔；恢复后很快又失效（含上线前失效）继续加长。
                     stable = (self.online_since is not None
@@ -699,6 +741,10 @@ class Worker:
                     await self.emit("state", {"state": "RECONNECTING", "error": type(exc).__name__})
                     await asyncio.sleep(min(30, 2 ** min(attempt, 5)) + random.random())
                 finally:
+                    if self.client is not None:
+                        # 连接失败、退避和续登期间保留上次成功连接的边界，不能用重新上线时间代替。
+                        silent = time.monotonic() - self.client.last_received
+                        self.reconnect_since = time.time() - silent - RECONNECT_OVERLAP_SECONDS
                     self.client = None
         finally:
             if self.sending and not self.sending.done():

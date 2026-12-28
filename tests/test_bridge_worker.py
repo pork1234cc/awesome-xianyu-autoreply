@@ -326,6 +326,8 @@ def catchup_worker(monkeypatch, pages, sessions=(), config=None):
     worker.key, worker.session = "A1", SimpleNamespace()
     worker.config = SimpleNamespace(raw=config or {})
     worker.monitor_start, worker.last_history_request = 1000, 0
+    worker.reconnect_since = None
+    worker.catchup_queue = []
     worker.positions, worker.checkpoints = {}, {}
     worker.http_lock = asyncio.Lock()
     worker.requests, worker.reports = [], []
@@ -369,6 +371,55 @@ async def test_catchup_pages_chat_list_until_floor_and_skips_synced_chats(monkey
     assert worker.catchup_queue == ["a", "b", "c", "system"]
     assert worker.catchup_stats == {"total": 4, "complete": 0, "gap": ""}
     assert worker.reports == []
+
+
+@pytest.mark.asyncio
+async def test_catchup_uses_newer_session_time_when_conversation_list_lags(monkeypatch):
+    worker = catchup_worker(monkeypatch, [conversation_page(0, 0, ("chat", 1500), ("old", 1200))],
+                            sessions=[("chat@goofish", 1_800_000), ("old", 1_100_000)])
+    worker.checkpoints = {"chat": 1500, "old": 1200}
+    await worker.catchup()
+    assert worker.catchup_queue == ["chat"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_checkpoint_covers_only_returned_history(monkeypatch):
+    """查询历史时收到更新推送，列表下轮仍停在较早时间，也要继续补未覆盖的区间。"""
+    now = int(time.time())
+    worker = catchup_worker(monkeypatch, [conversation_page(0, 0, ("chat", now - 120))])
+    worker.uid, worker.message_floor, worker.seen_sources = "seller", now - 3600, set()
+    worker.checkpoints = {"chat": now - 600}
+    worker.positions = {"chat": now - 90}
+    worker.reconnect_since = now - 300
+    model = {"message": {"cid": "chat", "messageId": "earlier", "createAt": (now - 120) * 1000,
+                         "extension": {"senderUserId": "buyer"},
+                         "content": {"contentType": 1, "text": {"text": "在吗"}}}}
+
+    async def request(frame):
+        return {"code": 200, "body": {"hasMore": 0, "userMessageModels": [model]}}
+
+    listing, worker.client = worker.client, SimpleNamespace(request=request)
+    assert await worker.read_history("chat", recovering=True)
+    assert worker.checkpoints["chat"] == now - 120
+    assert worker.reports[-1][1]["checkpoint"] == now - 120
+    worker.client, worker.last_history_request = listing, 0
+    worker.reconnect_since = now - 60
+    await worker.catchup()
+    assert worker.catchup_queue == ["chat"]
+
+
+@pytest.mark.asyncio
+async def test_catchup_keeps_discovered_chats_when_session_sync_times_out(monkeypatch):
+    worker = catchup_worker(monkeypatch, [conversation_page(0, 0, ("buyer", 1800))])
+    worker.reconnect_since = 1500
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(account_worker, "call", timeout)
+    await worker.catchup()
+    assert worker.catchup_queue == ["buyer"]
+    assert "超时" in worker.catchup_stats["gap"]
 
 
 @pytest.mark.asyncio

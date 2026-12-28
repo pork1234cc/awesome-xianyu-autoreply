@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from goofish_bridge import account_admin
 from goofish_bridge.account import AccountPaths, bound_uid, instance_lock, validate_uid
-from goofish_bridge.account_worker import worker_main
+from goofish_bridge.account_worker import RECONNECT_OVERLAP_SECONDS, worker_main
 from goofish_bridge.ai_client import AiSettings, AiSettingsReloader
 from goofish_bridge.auto_reply import AutoReplier
 from goofish_bridge.config import feishu_enabled, reply_ttl
@@ -85,7 +85,7 @@ def handle_worker_event(store, event, channels, test_customer=None):
         else:
             store.notice(f"worker:{key}:{event['id']}", f"{account['name']}：{text}")
     elif kind == "sync":
-        store.sync_result(key, uid, payload["cid"], payload["complete"], payload["gap"])
+        store.sync_result(key, uid, payload["cid"], payload["complete"], payload["gap"], payload.get("checkpoint"))
     elif kind == "result":
         task = store.task(payload["task_id"])
         if task is None:
@@ -360,6 +360,7 @@ def _run_locked(config, keys, stop_file, test_customer, duration, evidence=None,
     channels, processes, stops = {}, {}, {}
     # 等待退出后立即重启的账号：{账号编号: 强制结束期限}。
     reconnecting = {}
+    reconnect_since = {}
     restart_counts = dict.fromkeys(keys, 0)
     online_since = {}
     db_path = config.root / config.raw["app"]["database"]
@@ -398,6 +399,7 @@ def _run_locked(config, keys, stop_file, test_customer, duration, evidence=None,
             # 同步天数内活跃的会话才补拉；会话内从保留天数下限补拉完整消息，入库时另有同样的过滤。
             initial = {"monitor_start": store.history_floor(), "message_floor": store.message_floor(),
                        "positions": store.sync_positions(key),
+                       "reconnect_since": reconnect_since.pop(key, None),
                        "bitbrowser_detail": bitbrowser_details.pop(key, None), "own_avatar_due": store.own_avatar_due(key)}
             process = ctx.Process(target=worker_main, name=f"goofish-{key}",
                                   args=(str(config.root), key, channels[key], events, stops[key], initial))
@@ -454,6 +456,8 @@ def _run_locked(config, keys, stop_file, test_customer, duration, evidence=None,
                 for key, process in list(processes.items()):
                     if process.exitcode is not None:
                         processes.pop(key)
+                        # 手动重连和异常重启会换进程。只让退出的账号复查这段时间的会话。
+                        reconnect_since[key] = time.time() - RECONNECT_OVERLAP_SECONDS
                         online_since.pop(key, None)
                         reconnect = reconnecting.pop(key, None) is not None
                         if reconnect:

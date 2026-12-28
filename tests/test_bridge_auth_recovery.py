@@ -1,6 +1,7 @@
 """认证恢复沿用原账号和原连接队列，不访问真实平台。"""
 
 import asyncio
+import queue
 import threading
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -10,7 +11,10 @@ from unittest.mock import Mock
 import pytest
 
 from goofish_bridge import account_worker
+from goofish_bridge.store import Store
+from goofish_bridge.supervisor import handle_worker_event
 from goofish_cli.core.errors import AuthRequiredError, RiskControlError
+from tests.test_bridge_worker import conversation_page
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +36,7 @@ def worker_for_run():
     worker.pending_history, worker.auth_attempts = {}, []
     worker.auth_round, worker.online_since = 0, None
     worker.catchup_queue, worker.catchup_stats = [], {}
+    worker.reconnect_since = None
     worker.http_lock = asyncio.Lock()
     worker.session_refresh_at = time.monotonic() + 600
     worker.reports = []
@@ -49,6 +54,98 @@ def worker_for_run():
 
     worker.emit, worker.command_loop, worker.catchup = emit, command_loop, catchup
     return worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("disconnect", "interrupted"), [
+    (ConnectionError, False), (AuthRequiredError, False), (ConnectionError, True),
+])
+async def test_reconnect_recovers_missed_messages_even_with_early_push(monkeypatch, tmp_path, disconnect, interrupted):
+    """重连时同会话的新摘要先到、另一会话列表时间未更新，还有离线期间首次联系的新买家。"""
+    now = int(time.time())
+    worker = worker_for_run()
+    del worker.catchup  # 使用真实的会话发现与历史队列。
+    worker.own_avatar_due = False
+    worker.monitor_start, worker.message_floor = now - 86400, now - 7 * 86400
+    recent, old = now - 25 * 60, now - 31 * 60
+    worker.checkpoints = {"chat": now - 500, "recent": recent, "old": old}
+    worker.positions = worker.checkpoints.copy()
+    worker.last_history_request, worker.seen_sources = 0, set()
+    store = Store(tmp_path / "bridge.sqlite")
+    store.bind_account("A1", "seller", "测试账号", now=now - 3600)
+    store.ingest(dict(account_key="A1", account_uid="seller", cid="recent", customer_uid="buyer",
+                      source_message_id="seen", source_time=recent, received_at=recent, text="咨询商品",
+                      message_type="text", parse_state="OK"))
+    channels = {"A1": queue.Queue()}
+    connections, histories = [], []
+
+    async def emit(kind, payload, durable=False):
+        handle_worker_event(store, {"kind": kind, "account": worker.key, "uid": worker.uid,
+                                    "id": "test", "payload": payload, "durable": durable}, channels)
+
+    async def request(frame):
+        if frame["lwp"].endswith("listNewestPagination"):
+            if len(connections) == 1:
+                return conversation_page(0, 0, *worker.checkpoints.items())
+            if len(connections) == 3:
+                # 补拉中途又断线，下次列表暂时找不到刚才的新会话。
+                return conversation_page(0, 0, ("chat", now), ("recent", recent))
+            return conversation_page(0, 0, ("chat", now), ("new", now - 15),
+                                     ("recent", recent), ("old", old))
+        cid = frame["body"][0].removesuffix("@goofish")
+        histories.append((len(connections), cid))
+        if interrupted and len(connections) == 2 and cid == "new":
+            raise ConnectionError("历史查询中断")
+        messages = {"chat": [("push", now), ("missed", now - 20)],
+                    "new": [("first", now - 15)],
+                    "recent": [("delayed", now - 10), ("seen", recent), ("earlier", now - 29 * 60)]}
+        models = [{"message": {"cid": cid, "createAt": at * 1000, "messageId": source,
+                               "extension": {"senderUserId": "buyer"},
+                               "content": {"contentType": 1, "text": {"text": "咨询商品"}}}}
+                  for source, at in messages[cid]]
+        return {"code": 200, "body": {"hasMore": 0, "userMessageModels": models}}
+
+    async def observe(seconds):
+        if len(connections) == 1:
+            raise disconnect("连接中断")
+        if not worker.catchup_queue and not worker.pending_history:
+            worker.stop.set()
+
+    @asynccontextmanager
+    async def connect(*args, on_decoded, **kwargs):
+        connections.append(True)
+        if len(connections) == 2:
+            await on_decoded({"1": {"2": "chat", "3": "push", "5": now * 1000,
+                                    "10": {"senderUserId": "buyer", "reminderContent": "[图片]"}}})
+        yield SimpleNamespace(last_received=time.monotonic(), request=request, observe=observe)
+
+    async def no_sleep(seconds):
+        pass
+
+    worker.emit = emit
+    monkeypatch.setattr(account_worker.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(account_worker, "connection", connect)
+    monkeypatch.setattr(account_worker, "refresh_session", Mock())
+    monkeypatch.setattr(account_worker, "get_access_token", Mock(return_value="token"))
+    monkeypatch.setattr(account_worker, "call", Mock(return_value={"data": {"sessions": []}}))
+    try:
+        await asyncio.wait_for(worker.run(), 3)
+        rows = store.db.execute("SELECT source_message_id,offline FROM inbox_messages").fetchall()
+        assert sorted(map(tuple, rows)) == [
+            ("delayed", 1), ("earlier", 1), ("first", 1), ("missed", 1), ("push", 0), ("seen", 0)]
+        # 同一编号只显示一次，但买家确实发了多条相同内容时都要保留。
+        recent_chat = store.chat_transcript("A1", "recent", "buyer")
+        assert [row["at"] for row in recent_chat] == [now - 29 * 60, recent, now - 10]
+        assert len(store.chat_transcript("A1", "chat", "buyer")) == 2
+        if interrupted:
+            assert histories[:2] == [(2, "chat"), (2, "new")]
+            assert sorted(histories[2:]) == [(3, "chat"), (3, "new"), (3, "recent")]
+        else:
+            assert histories == [(2, "chat"), (2, "new"), (2, "recent")]
+        # 正常断网还会有一条账号状态通知，只统计买家消息的投递。
+        assert store.db.execute("SELECT COUNT(inbox_message_id) FROM feishu_outbox").fetchone()[0] == 6
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio

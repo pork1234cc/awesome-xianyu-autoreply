@@ -417,6 +417,30 @@ def test_new_live_message_does_not_erase_unfilled_recovery_gap(store):
     assert next_position["watermark"] == 500
 
 
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_history_reply_arriving_before_send_confirmation_displays_once(store, kind):
+    store.ingest(incoming())
+    store.state("A1", "ONLINE")
+    if kind == "text":
+        task = store.enqueue_local_reply("A1", "chat", "buyer", "收到", now=1000)
+    else:
+        task = store.enqueue_image_reply("A1", "chat", "buyer", "local", "a" * 32 + ".png", now=1000)
+    store.claim_reply("A1", "req", "uuid", now=1001)
+    assert store.record_history_reply("A1", "uid-a", "chat", "own", task["text"], 1002, now=1003)
+    store.finish_reply(task["task_id"], "SERVER_ACCEPTED", "own")
+    assert not store.record_history_reply("A1", "uid-a", "chat", "own", task["text"], 1002, now=1004)
+    replies = [m for m in store.chat_transcript("A1", "chat", "buyer") if m["role"] == "seller"]
+    assert [(m["source"], m["message_type"]) for m in replies] == [("local", kind)]
+
+
+def test_recovery_checkpoint_does_not_jump_to_concurrent_live_push(store):
+    store.ingest(incoming())
+    store.ingest(incoming(source="later") | {"source_time": 500})
+    store.sync_result("A1", "uid-a", "chat", True, "", checkpoint=200)
+    position, = store.sync_positions("A1")
+    assert (position["checkpoint"], position["watermark"]) == (200, 500)
+
+
 def test_recovery_gaps_are_persisted_without_notification_flood(store):
     store.sync_result("A1", "uid-a", "chat-one", False, "历史查询被拒绝")
     store.sync_result("A1", "uid-a", "chat-two", False, "历史正文结构未知")

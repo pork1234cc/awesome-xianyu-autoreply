@@ -24,7 +24,7 @@ DEFAULTS = {
         "auto_retry_unknown_send": False,
     },
     "recovery": {
-        # 启动补拉每次最多补的会话数：按最后活跃时间从新到旧，只补“历史消息同步天数”内有新消息的会话。
+        # 启动或重连后每轮最多补拉的会话数，按最后活跃时间从新到旧处理。
         "catchup_max_chats": 200,
     },
     "auto_reply": {
