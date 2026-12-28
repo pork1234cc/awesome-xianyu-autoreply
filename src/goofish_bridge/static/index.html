@@ -103,6 +103,7 @@
                 <select id="ship-select" class="field"></select>
               </label>
               <label id="ship-number" class="kv-label">订单号 <input id="ship-order" class="field" inputmode="numeric" maxlength="25" placeholder="自动识别或手动填写"></label>
+              <span id="ship-order-time" class="muted"></span>
               <label id="ship-text-row" class="kv-label">发货说明 <textarea id="ship-text" class="field" rows="3" maxlength="200" placeholder="选填，如网盘链接"></textarea></label>
               <button id="ship-button" type="submit" class="btn primary">无需物流发货</button>
               <button id="order-refund" type="button" class="btn hidden" aria-haspopup="dialog">查看退款</button>
@@ -558,7 +559,8 @@
                     <li>点击聊天记录里的商品卡片，用当前店铺的比特窗口打开详情。右键可选择<b>使用系统浏览器打开</b>或<b>复制商品链接</b>。</li>
                     <li>在工作台各页和弹窗里右键点文字，选<b>复制</b>。先选中一段文字就能只复制这段。右键点买家昵称、备注或消息预览，可直接复制对应内容。</li>
                     <li>输入框里没选中文字时，右键可复制整个内容。可编辑的文本框还支持剪切所选文字和粘贴。密钥框只提供粘贴。右键点聊天图片可复制或另存图片。</li>
-                    <li>右侧显示订单和商品。不用寄快递的订单点<b>无需物流发货</b>，<b>发货说明</b>会一起发给买家；点<b>编辑商品资料</b>补充这个商品的说明。</li>
+                    <li>右侧订单号下方显示<b>下单时间</b>。缺少拍下记录时，显示首条订单消息的时间或本机首次识别单号的时间。</li>
+                    <li>不用寄快递的订单点<b>无需物流发货</b>，<b>发货说明</b>会一起发给买家；点<b>编辑商品资料</b>补充这个商品的说明。</li>
                     <li>会话没有商品时，买家发来的商品卡片或闲鱼商品直链可以补齐商品信息。仅凭分享内容不会自动选择发货说明。</li>
                     <li>同一会话有多笔订单时，只有能确定唯一待发货订单才会自动选中。请在<b>选择订单</b>中核对单号与状态。旧记录可能缺少单号对应的状态，请对照闲鱼订单详情选择或手动填写。已发货、交易成功、退款中和已关闭的订单无法再次提交。</li>
                     <li>你在会话里是买家时不显示发货按钮。小刀订单请等刀成，并在闲鱼核对订单号和待发货状态。待刀成、待确认期间不会自动发货。</li>

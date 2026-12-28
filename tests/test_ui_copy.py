@@ -218,3 +218,31 @@ def test_key_field_only_allows_paste_even_when_revealed(page):
         key.click(button="right", position={"x": 14, "y": 14})
         assert page.get_by_role("menuitem").all_text_contents() == ["粘贴"]
         page.keyboard.press("Escape")
+
+
+def test_copy_order_time_follows_selected_order(page):
+    page.set_viewport_size({"width": 1440, "height": 900})
+    start = page.evaluate("new Date(2026, 11, 28, 14, 30, 10).getTime() / 1000")
+    orders = [
+        {"order_id": "1111111", "ordered_at": start, "first_seen_at": start + 300},
+        {"order_id": "2222222", "first_card_at": start + 60, "first_seen_at": start + 300},
+        {"order_id": "3333333", "first_seen_at": start + 120},
+    ]
+    page.route("**/api/orders?*", lambda route: route.fulfill(json={
+        "ok": True, "orders": orders, "default_order_id": "", "shipments": [], "items": {}, "role": "seller",
+    }))
+    page.locator(".ci-name").click()
+    selector = page.locator("#ship-select")
+    stamp = page.locator("#ship-order-time")
+    expect(selector).to_be_visible()
+    expect(stamp).to_be_hidden()
+    selector.select_option("1111111")
+    copy_text(page, "#ship-order-time", "下单时间 2026/12/28 14:30:10")
+    selector.select_option("2222222")
+    expect(stamp).to_have_text("首条订单消息 2026/12/28 14:31:10")
+    selector.select_option("3333333")
+    expect(stamp).to_have_text("首次识别时间 2026/12/28 14:32:10")
+    selector.select_option("manual")
+    page.locator("#ship-order").fill("4444444")
+    expect(stamp).to_be_hidden()
+    expect(stamp).to_have_text("")

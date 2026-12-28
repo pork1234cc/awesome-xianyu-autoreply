@@ -561,6 +561,35 @@ def test_orders_and_manual_shipment(server, tmp_path):
     assert server.post("/api/ship", {"account": "A9", "cid": "chat", "order_id": order}).status_code == 400
 
 
+def test_order_times_follow_each_order_and_keep_the_original_card_time(server, tmp_path):
+    seed = Store(tmp_path / "bridge.sqlite")
+    try:
+        for number in ("1111111", "2222222", "3333333"):
+            seed.record_chat_order("A1", "uid-a", "chat", number, now=600)
+        seed.record_chat_order("A1", "uid-a", "chat", "3333333", now=700)
+        # 补拉先收到发货、付款，再收到拍下卡片。多单会话里无单号的提示不能串到别的订单。
+        for number, at, text in [
+            ("1111111", 400, "你已发货"),
+            ("1111111", 200, "我已付款，等待你发货"),
+            ("1111111", 100, "我已拍下，待付款"),
+            ("2222222", 300, "我已付款，等待你发货"),
+            ("", 50, "我已拍下，待付款"),
+        ]:
+            seed.ingest(dict(account_key="A1", account_uid="uid-a", cid="chat", customer_uid="buyer",
+                             source_message_id=f"card-{at}", order_id=number, text=text, message_type="card",
+                             source_time=at, received_at=600, offline=True, parse_state="OK"))
+    finally:
+        seed.close()
+    data = server.get("/api/orders", params={"account": "A1", "cid": "chat"}).json()
+    orders = {row["order_id"]: row for row in data["orders"]}
+    assert orders["1111111"]["ordered_at"] == 100
+    assert orders["1111111"]["stage"] == "已发货"
+    assert "ordered_at" not in orders["2222222"] and orders["2222222"]["first_card_at"] == 300
+    assert "ordered_at" not in orders["3333333"] and "first_card_at" not in orders["3333333"]
+    assert orders["3333333"]["first_seen_at"] == 600
+    assert data["default_order_id"] == "2222222"
+
+
 def test_multiple_orders_require_selection_and_use_per_order_status(server, tmp_path):
     params = {"account": "A1", "cid": "chat"}
     with sqlite3.connect(tmp_path / "bridge.sqlite") as db:

@@ -1328,7 +1328,7 @@ class Store:
                 AND COALESCE(source_time,received_at)>=? AND parse_state='OK'
                 AND (message_type='card' OR is_notice(text)) AND order_stage(text)='待发货')"""
             params = (*params, key, uid, since)
-        cards = self.db.execute(f"""SELECT o.cid,o.order_id,o.customer_uid,o.text,
+        cards = self.db.execute(f"""SELECT o.cid,o.order_id,o.customer_uid,o.text,o.source_time,
                  COALESCE(o.source_time,o.received_at) AS at
           FROM inbox_messages o WHERE o.account_key=? AND o.account_uid=?{scope}
             AND o.parse_state='OK' AND (o.message_type='card' OR is_notice(o.text))
@@ -1351,6 +1351,11 @@ class Store:
                 unresolved[chat] = card["at"]
                 continue
             order = orders[number]
+            # 卡片已按时间升序排列。拍下时间与最新状态分开保留，补拉接收时间不能当作下单时间。
+            if (card["source_time"] or 0) > 0:
+                order.setdefault("first_card_at", card["source_time"])
+                if stage == "待付款":
+                    order.setdefault("ordered_at", card["source_time"])
             order.update(stage=stage, at=card["at"], customer_uid=card["customer_uid"])
         for chat, by_number in groups.items():
             if since is not None and roles.get(chat) != "seller":
@@ -1375,7 +1380,8 @@ class Store:
     def order_options(self, key, uid, cid):
         """订单栏展示逐单状态，只有明确的默认单号才允许自动填入。"""
         _, rows, default = next(self._order_groups(key, uid, cid), (cid, [], ""))
-        fields = ("order_id", "item_id", "source", "first_seen_at", "updated_at", "stage")
+        fields = ("order_id", "item_id", "source", "first_seen_at", "updated_at", "stage",
+                  "ordered_at", "first_card_at")
         return {"orders": [{k: row[k] for k in fields if k in row} for row in rows],
                 "default_order_id": default}
 

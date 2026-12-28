@@ -1309,6 +1309,13 @@ function resetShipButton() {
   $("ship-button").textContent = "无需物流发货";
 }
 
+function orderTimeText(order) {
+  if (order?.ordered_at > 0) return "下单时间 " + fmtTime(order.ordered_at);
+  if (order?.first_card_at > 0) return "首条订单消息 " + fmtTime(order.first_card_at);
+  if (order?.first_seen_at > 0) return "首次识别时间 " + fmtTime(order.first_seen_at);
+  return "";
+}
+
 // 手工修改的发货说明按订单保留，切换订单时不沿用上一单的内容。
 function renderShipOrder(chat) {
   const ship = state.ship;
@@ -1318,6 +1325,7 @@ function renderShipOrder(chat) {
   $("ship-choice").classList.toggle("hidden", !multiple);
   $("ship-number").classList.toggle("hidden", multiple && !ship.manual);
   $("ship-select").value = ship.manual ? "manual" : order ? number : "";
+  $("ship-order-time").textContent = orderTimeText(order);
   const shipment = ship.shipments.find((s) => s.order_id === number);
   const stage = order?.stage || (!number && !ship.orders.length ? chat.order_stage : "");
   $("ctx-stage").replaceChildren(stage ? h("span", { class: stageClass(stage) }, stage) : "");
