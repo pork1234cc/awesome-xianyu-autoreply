@@ -41,6 +41,8 @@ PURGE_INTERVAL = 86400
 PURGE_BATCH = 200
 # 不是买家昵称的通用通知标题（reminderTitle），会话列表选名时排在最后。2026-11-23 正式库补拉消息实见。
 GENERIC_NICKNAMES = ("你有一条新消息",)
+CUSTOMER_FLAGS = ("", "red", "orange", "yellow", "green", "blue", "purple")
+CUSTOMER_NOTE_MAX = 200
 # 与界面账号状态文字一致（static/app.js LABELS.account）。
 ACCOUNT_STATE_LABELS = {"ONLINE": "在线", "STARTING": "启动中", "RECONNECTING": "重连中",
                         "AUTH_REFRESHING": "认证恢复中", "AUTH_REQUIRED": "需检查登录",
@@ -196,6 +198,11 @@ class Store:
           updated_at REAL NOT NULL, manual_at REAL NOT NULL DEFAULT 0, manual_reason TEXT NOT NULL DEFAULT '',
           item_title TEXT NOT NULL DEFAULT '', read_at REAL NOT NULL DEFAULT 0,
           PRIMARY KEY(account_key,account_uid,cid)
+        );
+        CREATE TABLE IF NOT EXISTS customer_notes (
+          account_key TEXT NOT NULL REFERENCES accounts(account_key) ON DELETE CASCADE,
+          account_uid TEXT NOT NULL, customer_uid TEXT NOT NULL, flag TEXT NOT NULL, note TEXT NOT NULL,
+          PRIMARY KEY(account_key,account_uid,customer_uid)
         );
         CREATE TABLE IF NOT EXISTS app_replies (
           account_key TEXT NOT NULL, account_uid TEXT NOT NULL, cid TEXT NOT NULL, source_message_id TEXT NOT NULL,
@@ -1511,6 +1518,32 @@ class Store:
         rows = self.db.execute(sql + " ORDER BY requested_at DESC LIMIT ?", (*args, limit)).fetchall()
         return [self._shipment_row(r) for r in rows]
 
+    def save_customer_note(self, key, uid, cid, customer_uid, flag, note):
+        """按右键点中的会话核对身份，备注归本店的买家所有，不随会话过期。"""
+        if not all(isinstance(value, str) and value.strip() for value in (key, uid, cid, customer_uid)):
+            raise ValueError("会话信息不完整，请刷新后重试")
+        if flag not in CUSTOMER_FLAGS:
+            raise ValueError("请选择有效的旗标颜色")
+        if not isinstance(note, str) or any(c in note for c in "\r\n\0"):
+            raise ValueError("备注请填写单行文字")
+        note = note.strip()
+        if len(note) > CUSTOMER_NOTE_MAX:
+            raise ValueError(f"备注最多 {CUSTOMER_NOTE_MAX} 字")
+        with self.db:
+            target = self.db.execute("""SELECT 1 FROM inbox_messages i
+              JOIN accounts a ON a.account_key=i.account_key AND a.expected_uid=i.account_uid
+              WHERE i.account_key=? AND i.account_uid=? AND i.cid=? AND i.customer_uid=?
+                AND i.parse_state='OK' LIMIT 1""", (key, uid, cid, customer_uid)).fetchone()
+            if not target:
+                raise ValueError("会话已变更，请刷新后重试")
+            if not flag and not note:
+                self.db.execute("""DELETE FROM customer_notes
+                  WHERE account_key=? AND account_uid=? AND customer_uid=?""", (key, uid, customer_uid))
+                return
+            self.db.execute("""INSERT INTO customer_notes(account_key,account_uid,customer_uid,flag,note)
+              VALUES(?,?,?,?,?) ON CONFLICT(account_key,account_uid,customer_uid) DO UPDATE SET
+                flag=excluded.flag,note=excluded.note""", (key, uid, customer_uid, flag, note))
+
     def mark_chat_read(self, key, uid, cid, now=None):
         """桌面界面打开会话即视为已读；只前移，不因较早的请求回退。"""
         now = time.time() if now is None else now
@@ -1714,6 +1747,7 @@ class Store:
               WHERE l.rank=1)
           SELECT m.account_key, m.account_uid, m.cid, m.customer_uid,
                  COALESCE(b.customer_name, m.customer_name) AS customer_name,
+                 COALESCE(c.flag,'') AS customer_flag, COALESCE(c.note,'') AS customer_note,
                  CASE WHEN r.at>{_buyer_at("m")} THEN '我：' || r.text
                       WHEN m.message_type='card' THEN strip_markup(m.text) ELSE m.text END AS last_text,
                  CASE WHEN r.at>{_buyer_at("m")} THEN r.at ELSE m.received_at END AS last_at,
@@ -1728,6 +1762,8 @@ class Store:
                  {_awaiting_reply("m")} AS unread
           FROM latest m
           JOIN accounts a ON a.account_key=m.account_key
+          LEFT JOIN customer_notes c ON c.account_key=m.account_key AND c.account_uid=m.account_uid
+            AND c.customer_uid=m.customer_uid
           LEFT JOIN own_latest r ON r.inbox_id=m.id AND r.rank=1
           LEFT JOIN chat_state s ON s.account_key=m.account_key AND s.account_uid=m.account_uid AND s.cid=m.cid
           LEFT JOIN item_notes n ON n.item_id=s.item_id

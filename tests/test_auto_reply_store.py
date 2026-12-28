@@ -351,6 +351,31 @@ def test_new_columns_are_added_to_existing_database(tmp_path):
     second.close()
 
 
+def test_customer_note_follows_buyer_in_one_shop_only(store, tmp_path):
+    incoming(store, "m1")
+    incoming(store, "m2", cid="other")
+    incoming(store, "m3", cid="third", buyer="second")
+    incoming(store, "m4", key="A2", uid="uid-b")
+    store.save_customer_note("A1", "uid-a", "chat", "buyer", "blue", "周五跟进")
+    # 另开连接，确认备注已落盘。同一买家的多个会话共享备注，其他买家和店铺不受影响。
+    reader = Store(tmp_path / "bridge.sqlite")
+    try:
+        assert {(c["account_key"], c["cid"]): (c["customer_flag"], c["customer_note"])
+                for c in reader.list_chats()} == {
+            ("A1", "chat"): ("blue", "周五跟进"), ("A1", "other"): ("blue", "周五跟进"),
+            ("A1", "third"): ("", ""), ("A2", "chat"): ("", ""),
+        }
+    finally:
+        reader.close()
+    # 会话过期后买家再来仍显示备注，删除店铺时一并清除。
+    store.purge_expired(now=1000 + 100 * 86400)
+    assert not store.list_chats()
+    incoming(store, "m5", cid="returning", received=1001 + 100 * 86400)
+    assert store.list_chats()[0]["customer_note"] == "周五跟进"
+    store.delete_account("A1")
+    assert not store.db.execute("SELECT 1 FROM customer_notes").fetchone()
+
+
 def test_list_chats_shows_latest_message_pause_and_decision(store):
     first = incoming(store, "m1", "在吗", received=1000, item="777")
     store.enqueue_auto_reply(first, ["在的"], "keyword", now=1001)

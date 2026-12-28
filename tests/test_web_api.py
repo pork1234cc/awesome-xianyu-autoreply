@@ -162,6 +162,31 @@ def test_status_reports_unread_chats_per_account(server, tmp_path):
     assert unread() == 1
 
 
+def test_customer_note_edits_only_local_annotation(server):
+    target = dict(account="A1", account_uid="uid-a", cid="chat", customer="buyer")
+    before = server.get("/api/chats").json()["chats"][0]
+    assert before["unread"] and not before["customer_flag"] and not before["customer_note"]
+    messages = server.get("/api/transcript", params=target).json()
+    for flag, note in [("red", "  <老客户>  "), ("", "跟进"), ("purple", "  "), ("", "")]:
+        assert server.post("/api/chats/note", dict(target, flag=flag, note=note)).json()["ok"]
+        chat = server.get("/api/chats").json()["chats"][0]
+        assert chat == dict(before, customer_flag=flag, customer_note=note.strip())
+    assert server.get("/api/transcript", params=target).json() == messages
+
+
+def test_customer_note_rejects_invalid_or_stale_target_and_keeps_saved_content(server):
+    payload = dict(account="A1", account_uid="uid-a", cid="chat", customer="buyer", flag="green", note="待跟进")
+    assert server.post("/api/chats/note", payload, token="").status_code == 401
+    assert server.post("/api/chats/note", payload).json()["ok"]
+    for change in ({"account": "A2"}, {"account_uid": "old"}, {"cid": "other"}, {"customer": "other"},
+                   {"customer": []}, {"flag": "#fff"}, {"flag": []}, {"note": None}, {"note": "长" * 201},
+                   {"note": "一\n二"}):
+        assert server.post("/api/chats/note", {**payload, **change}).status_code == 400
+    assert server.post("/api/chats/note", {"account": "A1"}).status_code == 400
+    chat = server.get("/api/chats").json()["chats"][0]
+    assert (chat["customer_flag"], chat["customer_note"]) == ("green", "待跟进")
+
+
 def test_reply_enqueues_local_task_and_marks_human_priority(server):
     chats = server.get("/api/chats").json()["chats"]
     assert [(c["cid"], c["customer_name"], c["paused_until"]) for c in chats] == [("chat", "小王", 0)]

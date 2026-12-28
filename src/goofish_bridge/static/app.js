@@ -510,6 +510,76 @@ function shopAvatar(key, name, url) {
   return avatar;
 }
 
+// 弹窗独立于会话列表。轮询重绘或新消息改变排序时，始终编辑右键点中的买家。
+const flagNames = { red: "红色", orange: "橙色", yellow: "黄色", green: "绿色", blue: "蓝色", purple: "紫色" };
+const flagIcon = () => $("flag-icon").content.cloneNode(true);
+const noteDialog = $("note-dialog");
+let noteTarget = null, noteRevision = 0;
+
+function selectFlag(color) {
+  for (const button of $("note-flags").children) {
+    const selected = button.dataset.flag === color;
+    button.setAttribute("aria-pressed", String(selected));
+    button.title = button.getAttribute("aria-label") + (selected ? "，再次点击取消" : "");
+  }
+}
+
+$("note-flags").replaceChildren(...Object.entries(flagNames).map(([color, name]) =>
+  h("button", { type: "button", "data-flag": color, "aria-label": name + "小旗",
+    onclick: (event) => {
+      selectFlag(event.currentTarget.getAttribute("aria-pressed") === "true" ? "" : color);
+      $("note-text").focus();
+    } }, flagIcon())));
+
+function openNote(event, chat) {
+  event.preventDefault();
+  if ($("note-save").disabled) return;
+  closeChatMenu();
+  noteTarget = chat;
+  selectFlag(chat.customer_flag);
+  $("note-text").value = chat.customer_note;
+  $("note-text").placeholder = `给${chat.customer_name}写备注`;
+  noteDialog.setAttribute("aria-label", `${chat.account_name} · ${chat.customer_name}的备注`);
+  noteDialog.show();
+  positionMenu(event, noteDialog);
+  $("note-text").focus();
+}
+
+function closeNote() {
+  if (!noteDialog.open || $("note-save").disabled) return;
+  noteDialog.close();
+  noteTarget = null;
+}
+
+$("note-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!noteTarget || $("note-save").disabled) return;
+  const chat = noteTarget;
+  const flag = $("note-flags").querySelector('[aria-pressed="true"]')?.dataset.flag || "";
+  const note = $("note-text").value.trim();
+  for (const field of event.target.elements) field.disabled = true;
+  try {
+    await api("/api/chats/note", { account: chat.account_key, account_uid: chat.account_uid,
+      cid: chat.cid, customer: chat.customer_uid, flag, note });
+  } catch {
+    setMessage("备注保存失败，请重试。若会话已变更，请重新打开备注。", true);
+    return;
+  } finally {
+    for (const field of event.target.elements) field.disabled = false;
+    $("note-text").focus();
+  }
+  closeNote();
+  noteRevision++;
+  for (const row of state.chats) {
+    if (row.account_key === chat.account_key && row.account_uid === chat.account_uid && row.customer_uid === chat.customer_uid) {
+      row.customer_flag = flag;
+      row.customer_note = note;
+    }
+  }
+  renderChats();
+  setMessage(flag || note ? "备注已保存" : "备注已移除");
+});
+
 function renderChats() {
   const current = state.current ? chatKey(state.current) : "";
   const shown = state.chats.filter((c) => state.stage === "全部" || c.order_stage === state.stage);
@@ -520,11 +590,14 @@ function renderChats() {
     const active = chatKey(chat) === current;
     const mode = closedNow(chat) ? "已关闭" : pausedNow(chat) ? "已暂停" : chat.manual_at ? "人工优先" : "";
     return h("button", { type: "button", class: `ci${active ? " on" : ""}${chat.unread ? " un" : ""}`,
-                         title: state.listFold ? `${chat.customer_name}\n${chat.last_text}` : null,
+                         title: state.listFold ? [chat.customer_name, chat.customer_note, chat.last_text].filter(Boolean).join("\n") : null,
+                         oncontextmenu: (event) => openNote(event, chat),
                          onclick: () => openChat(chat) },
-      buyerAvatar(chat, chat.unread ? h("span", { class: "ub", title: "待回复" }) : null),
+      buyerAvatar(chat, chat.unread ? h("span", { class: "ub", title: "待回复" }) : null,
+        chat.customer_flag ? h("span", { "data-flag": chat.customer_flag, title: flagNames[chat.customer_flag] + "小旗" }, flagIcon()) : null),
       h("span", { class: "ci-body" },
-        h("span", { class: "ci-top" }, h("span", { class: "ci-name" }, chat.customer_name),
+        h("span", { class: "ci-top" }, h("span", { class: "ci-name", title: chat.customer_name }, chat.customer_name),
+          chat.customer_note ? h("span", { class: "ci-note", title: chat.customer_note }, chat.customer_note) : null,
           h("span", { class: "ci-time", title: fmtTime(chat.last_at) }, fmtShort(chat.last_at))),
         h("span", { class: "ci-prev" }, chat.last_text),
         h("span", { class: "chips" },
@@ -541,10 +614,10 @@ const chatFilter = () => new URLSearchParams({ account: state.account, name: $("
 
 async function refreshChats() {
   try {
-    const params = chatFilter();
+    const params = chatFilter(), revision = noteRevision;
     const { chats } = await api(`/api/chats?${params}`);
-    // 请求期间账号或筛选条件已变：丢弃旧结果，由新条件的请求刷新。
-    if (chatFilter().toString() !== params.toString()) return;
+    // 防止保存前发出的查询回包覆盖刚保存的备注。
+    if (revision !== noteRevision || chatFilter().toString() !== params.toString()) return;
     state.chats = chats;
     if (state.current) state.current = state.chats.find((c) => chatKey(c) === chatKey(state.current)) || state.current;
     // 正在查看的会话来了新消息，直接算已读；窗口最小化或不在前台时保留未读。
@@ -684,6 +757,10 @@ function openChatMenu(event, items) {
   menu.replaceChildren(...items.map(([text, run]) => h("button", { type: "button", class: "chat-menu-item", role: "menuitem",
     onclick: () => { closeChatMenu(); run(); } }, text)));
   menu.classList.remove("hidden");
+  positionMenu(event, menu);
+}
+
+function positionMenu(event, menu) {
   // 靠近窗口右边或底边时向内收，菜单不超出窗口。
   menu.style.left = `${Math.max(0, Math.min(event.clientX, innerWidth - menu.offsetWidth - 4))}px`;
   menu.style.top = `${Math.max(0, Math.min(event.clientY, innerHeight - menu.offsetHeight - 4))}px`;
@@ -757,11 +834,22 @@ $("transcript").addEventListener("contextmenu", (event) => {
   const selected = selection && !selection.isCollapsed && selection.containsNode(bub, true) ? selection.toString() : "";
   openChatMenu(event, [[selected ? "复制所选" : "复制", () => copyText(selected || bub.textContent)]]);
 });
-document.addEventListener("pointerdown", (event) => { if (!event.target.closest("#chat-menu")) closeChatMenu(); });
-document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeChatMenu(); });
+document.addEventListener("pointerdown", (event) => {
+  if (event.target.closest("#chat-menu")) return;
+  closeChatMenu();
+  if (!noteDialog.contains(event.target)) closeNote();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.isComposing) return;
+  if ($("chat-menu").classList.contains("hidden")) closeNote();
+  closeChatMenu();
+});
 $("transcript").addEventListener("scroll", closeChatMenu);
 window.addEventListener("blur", closeChatMenu);
 window.addEventListener("resize", closeChatMenu);
+window.addEventListener("resize", () => {
+  if (noteDialog.open) positionMenu({ clientX: noteDialog.offsetLeft, clientY: noteDialog.offsetTop }, noteDialog);
+});
 
 async function refreshTranscript() {
   const chat = state.current;
@@ -1002,29 +1090,29 @@ $("reply-text").addEventListener("paste", (event) => {
 });
 $("image-cancel").addEventListener("click", clearPendingImage);
 
-// 输入框右键菜单：桌面窗口没有默认菜单，提供剪切、复制、粘贴；剪贴板是截图时与 Ctrl+V 一样作为待发图片。
-async function pasteReply() {
-  const box = $("reply-text");
+// 桌面窗口没有默认右键菜单。仅回复框接受图片，备注框只插入文字。
+async function pasteInput(box) {
   box.focus();
   try {
     for (const item of await navigator.clipboard.read()) {
       const type = item.types.find((t) => t.startsWith("image/"));
-      if (type) { setPendingImage(new File([await item.getType(type)], "", { type })); return; }
+      if (type && box === $("reply-text")) { setPendingImage(new File([await item.getType(type)], "", { type })); return; }
       if (item.types.includes("text/plain")) {
         // execCommand 插入可用 Ctrl+Z 撤销，并按 maxlength 截断。
-        document.execCommand("insertText", false, await (await item.getType("text/plain")).text());
+        const text = await (await item.getType("text/plain")).text();
+        if (document.activeElement === box) document.execCommand("insertText", false, text);
         return;
       }
     }
   } catch (error) { setMessage(`粘贴失败：${clipboardError(error)}`, true); }
 }
 
-$("reply-text").addEventListener("contextmenu", (event) => {
+function inputMenu(event) {
   event.preventDefault();
   const box = event.currentTarget;
   const { selectionStart: start, selectionEnd: end } = box;
   const selected = box.value.slice(start, end);
-  const items = [["粘贴", pasteReply]];
+  const items = [["粘贴", () => pasteInput(box)]];
   if (selected) {
     items.unshift(["剪切", async () => {
       // 复制失败时不删除，避免文字丢失。
@@ -1037,7 +1125,9 @@ $("reply-text").addEventListener("contextmenu", (event) => {
     }], ["复制", () => copyText(selected)]);
   }
   openChatMenu(event, items);
-});
+}
+$("reply-text").addEventListener("contextmenu", inputMenu);
+$("note-text").addEventListener("contextmenu", inputMenu);
 
 // 拖入图片：与选择文件、粘贴截图同一入口，仍需点“发送图片”；在窗口其他位置松手时拦截，防止 WebView 直接打开文件。
 let dragDepth = 0;

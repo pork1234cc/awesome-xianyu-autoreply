@@ -143,6 +143,7 @@ class Api:
             ("GET", "/api/status"): self.status, ("POST", "/api/bridge"): self.bridge,
             ("GET", "/api/chats"): self.chats, ("GET", "/api/transcript"): self.transcript,
             ("POST", "/api/chats/read"): self.read_chat,
+            ("POST", "/api/chats/note"): self.save_customer_note,
             ("POST", "/api/reply"): self.reply, ("POST", "/api/pause"): self.pause,
             ("POST", "/api/resume"): self.resume, ("POST", "/api/auto-reply"): self.auto_reply_switch,
             ("POST", "/api/auto-ship"): self.auto_ship_switch,
@@ -319,6 +320,11 @@ class Api:
 
     def read_chat(self, query, body):
         self.store.mark_chat_read(body["account"], self._uid(body["account"]), body["cid"])
+        return {}
+
+    def save_customer_note(self, query, body):
+        self.store.save_customer_note(body["account"], body["account_uid"], body["cid"], body["customer"],
+                                      body["flag"], body["note"])
         return {}
 
     def orders(self, query, body):

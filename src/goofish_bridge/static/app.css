@@ -174,6 +174,8 @@ textarea.field { resize: vertical; }
 .ci-top { display: flex; align-items: baseline; gap: 6px; }
 .ci-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ci.un .ci-name { font-weight: 700; }
+.ci-note { flex: none; max-width: 48%; padding: 0 6px; border-radius: 6px; background: var(--chip-bg); color: var(--text-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ci.on .ci-note { background: var(--panel); }
 .ci-time { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .ci-prev { display: block; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 1px 0 6px; }
 .ci.un .ci-prev { color: var(--text-2); }
@@ -312,6 +314,24 @@ textarea.field { resize: vertical; }
 .chat-menu-item { padding: 6px 12px; border: none; border-radius: 6px; background: none; text-align: left; white-space: nowrap; cursor: pointer; }
 .chat-menu-item:hover, .chat-menu-item:focus-visible { background: var(--hover); outline: none; }
 .buyer-av .ub:empty { min-width: 10px; width: 10px; height: 10px; padding: 0; top: -1px; right: -1px; }
+
+/* 买家备注：小旗留在头像右下角，折叠后仍可见，避开右上角未读点。 */
+[data-flag="red"] { color: #eb4343; }
+[data-flag="orange"] { color: #f38021; }
+[data-flag="yellow"] { color: #e8b309; }
+[data-flag="green"] { color: #20af71; }
+[data-flag="blue"] { color: #3584ed; }
+[data-flag="purple"] { color: #9962e8; }
+[data-flag] svg { width: 20px; height: 20px; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.buyer-av [data-flag] { position: absolute; bottom: -4px; right: -4px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--panel); }
+.buyer-av [data-flag] svg { width: 16px; height: 16px; }
+#note-dialog { position: fixed; inset: auto; z-index: 39; margin: 0; width: min(268px, 96vw); padding: 12px; border-radius: 12px; }
+#note-form { gap: 8px; }
+#note-flags { display: flex; justify-content: space-between; }
+#note-flags button { width: 34px; height: 32px; display: grid; place-items: center; background: none; border: none; border-radius: 8px; cursor: pointer; }
+#note-flags button:hover { background: var(--hover); }
+#note-flags button[aria-pressed="true"] { background: color-mix(in srgb, currentColor 12%, transparent); box-shadow: inset 0 0 0 2px currentColor; }
+#note-text { min-height: 32px; padding-block: 4px; }
 
 /* 管理页：内容面板浮在画布上 */
 .page.active { flex: 1; min-height: 0; overflow-y: auto; }
@@ -542,7 +562,7 @@ dialog .inline .field { flex: 1; min-width: 0; }
   .workspace.active.list-fold { --list-w: 64px; }
   .list-fold .list-head { padding: 14px 0; }
   .list-fold .acc-title { justify-content: center; }
-  .list-fold .acc-title > :not(.list-fold-btn), .list-fold .search, .list-fold .stage-tabs, .list-fold .ci-body { display: none; }
+  .list-fold .acc-title > :not(.list-fold-btn), .list-fold .head-switches, .list-fold .search, .list-fold .stage-tabs, .list-fold .ci-body { display: none; }
   .list-fold .list-fold-btn svg { transform: rotate(180deg); }
   .list-fold .chats { padding: 6px 4px; }
   .list-fold .ci { grid-template-columns: 40px; justify-content: center; padding: 10px 0; }
