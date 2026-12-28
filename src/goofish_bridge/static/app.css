@@ -216,7 +216,13 @@ textarea.field { resize: vertical; }
 .bubble.sys .bcol { align-items: center; }
 .bubble.sys .bub { background: var(--selected); font-size: 12px; color: var(--muted); padding: 4px 12px; border-radius: 12px; text-align: center; }
 .chat-image { display: block; max-width: 220px; max-height: 220px; border-radius: 8px; cursor: zoom-in; }
-.chat-image.full { max-width: 100%; max-height: none; cursor: zoom-out; }
+/* 悬停预览不抢鼠标，仍能在缩略图上右键或拖出图片。点击固定后可滚动查看长图。 */
+#chat-zoom { position: fixed; inset: 0; z-index: 35; display: flex; pointer-events: none; background: rgba(15, 17, 20, .48); }
+#chat-zoom:empty { display: none; }
+#chat-zoom img { width: min(92vw, calc(88vh * var(--ratio))); max-height: none; flex: none; margin: auto;
+  background: var(--panel); box-shadow: var(--shadow-float); cursor: zoom-out; }
+#chat-zoom.pinned { pointer-events: auto; overflow: auto; overscroll-behavior: contain; padding: 16px; cursor: zoom-out; }
+#chat-zoom.pinned img { width: clamp(60vw, calc(88vh * var(--ratio)), min(92vw, 100%)); }
 .image-preview { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: center; flex: none; }
 .image-preview img { max-height: 80px; max-width: 160px; border-radius: 8px; border: 1px solid var(--line); }
 /* 输入区：输入框、图片按钮、状态提示与发送按钮收在一个圆角框内 */

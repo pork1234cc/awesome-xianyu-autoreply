@@ -490,6 +490,7 @@ function renderStageTabs() {
 }
 
 function openChat(chat) {
+  closeChatZoom();
   state.current = chat;
   state.lastTranscript = "";
   clearPendingImage();
@@ -660,6 +661,7 @@ function showChat(chat) {
   $("ctx-empty").classList.toggle("hidden", has);
   $("ctx-body").classList.toggle("hidden", !has);
   if (!has) {
+    closeChatZoom();
     $("transcript").replaceChildren();
     $("tab-chats").classList.remove("ctx-open");
   }
@@ -734,7 +736,61 @@ async function chatAction(path, extra = {}) {
   if (state.current) { renderChatHeader(state.current); renderContext(state.current); }
 }
 
-// 闲鱼图片（客户图片与本人在 App 发的图片）只显示图片 CDN 地址（与 CSP 一致），点击在缩略图与原尺寸之间切换。
+// 预览复用已加载的闲鱼图片或本地 blob 地址，不改变气泡尺寸和聊天记录的滚动位置。
+const chatZoom = $("chat-zoom");
+let chatZoomTimer;
+function cancelChatZoomTimer() {
+  clearTimeout(chatZoomTimer);
+  chatZoomTimer = null;
+}
+
+function closeChatZoom() {
+  cancelChatZoomTimer();
+  chatZoom.classList.remove("pinned");
+  chatZoom.replaceChildren();
+}
+
+function showChatZoom(img, pinned) {
+  cancelChatZoomTimer();
+  if (!img.isConnected || img.naturalWidth <= 1 || img.naturalHeight <= 1) return;
+  if (chatZoom.firstChild?.src !== img.src) {
+    const large = img.cloneNode();
+    large.removeAttribute("loading");
+    large.style.setProperty("--ratio", img.naturalWidth / img.naturalHeight);
+    // 小图也放大，最多为原宽的三倍，避免图标铺满窗口。
+    large.style.maxWidth = `${img.naturalWidth * 3}px`;
+    chatZoom.replaceChildren(large);
+  }
+  chatZoom.classList.toggle("pinned", pinned);
+  chatZoom.scrollTop = 0;
+}
+
+function hideHoverZoom() {
+  if (!chatZoom.classList.contains("pinned")) closeChatZoom();
+}
+
+// 关闭固定大图时浏览器会重新触发缩略图的 pointerenter，等鼠标实际移动后才再次预览。
+function scheduleChatZoom(event) {
+  if (chatZoomTimer || chatZoom.firstChild || event.pointerType === "touch" || event.buttons) return;
+  const img = event.target;
+  if (!img.complete || !img.naturalWidth || !img.matches(":hover")) return;
+  chatZoomTimer = setTimeout(() => {
+    if (img.matches(":hover") && $("chat-menu").classList.contains("hidden")) showChatZoom(img, false);
+    else chatZoomTimer = null;
+  }, 180);
+}
+
+function chatImage(attrs) {
+  return h("img", { class: "chat-image", ...attrs, onpointermove: scheduleChatZoom, onload: scheduleChatZoom,
+                    onpointerleave: hideHoverZoom, oncontextmenu: hideHoverZoom, ondragstart: hideHoverZoom,
+                    onclick: (event) => showChatZoom(event.target, true) });
+}
+
+chatZoom.addEventListener("click", closeChatZoom);
+$("transcript").addEventListener("scroll", hideHoverZoom);
+window.addEventListener("blur", closeChatZoom);
+
+// 闲鱼图片（客户图片与本人在 App 发的图片）只显示图片 CDN 地址（与 CSP 一致）。
 // data-fetch 是右键复制、另存时取图片的本地接口（CSP 不允许页面直连 CDN），data-at 用于另存文件名。
 function messageBody(m, chat) {
   if (m.item_card) return shareCard(m.item_card, chat.account_key);
@@ -742,9 +798,9 @@ function messageBody(m, chat) {
   if (m.text === "[卡片消息]") return "[卡片消息]（未取到正文，请到闲鱼查看）";
   if (m.image_source === "local" && m.image_ref) return outgoingThumb(m.image_ref, m.at);
   if (!(m.image_url || "").startsWith("https://img.alicdn.com/")) return m.text;
-  return h("img", { class: "chat-image", src: m.image_url, alt: m.role === "seller" ? "我方图片" : "客户图片", loading: "lazy",
-                    referrerpolicy: "no-referrer", "data-fetch": `/api/chat-image?url=${encodeURIComponent(m.image_url)}`,
-                    "data-at": m.at, onclick: (event) => event.target.classList.toggle("full") });
+  return chatImage({ src: m.image_url, alt: m.role === "seller" ? "我方图片" : "客户图片", loading: "lazy",
+                     referrerpolicy: "no-referrer", "data-fetch": `/api/chat-image?url=${encodeURIComponent(m.image_url)}`,
+                     "data-at": m.at });
 }
 
 // 订单卡片和方括号系统提示（如“[我已付款，等待你发货]”）居中显示，与买家消息区分。
@@ -757,8 +813,7 @@ function outgoingThumb(ref, at) {
   const cached = thumbs.get(ref);
   if (cached === "") return "[图片]（已清理）";
   const path = `/api/outgoing-image?ref=${encodeURIComponent(ref)}`;
-  const img = h("img", { class: "chat-image", alt: "已发送图片", "data-fetch": path, "data-at": at,
-                         onclick: (event) => event.target.classList.toggle("full") });
+  const img = chatImage({ alt: "已发送图片", "data-fetch": path, "data-at": at });
   if (typeof cached === "string") { img.src = cached; return img; }
   const pending = cached || fetch(path, { headers: { "X-Token": token } })
     .then((response) => (response.ok ? response.blob() : null))
@@ -889,7 +944,10 @@ document.addEventListener("pointerdown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.isComposing) return;
-  if ($("chat-menu").classList.contains("hidden")) return closeNote();
+  if ($("chat-menu").classList.contains("hidden")) {
+    closeChatZoom();
+    return closeNote();
+  }
   event.preventDefault();
   closeChatMenu();
 });
@@ -919,6 +977,7 @@ async function refreshTranscript() {
     const signature = JSON.stringify(messages);
     if (signature === state.lastTranscript) return;
     const box = $("transcript");
+    hideHoverZoom();
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40 || !state.lastTranscript;
     state.lastTranscript = signature;
     // 气泡不带头像（2026-11-26 本人要求）：买家靠左白底，我方靠右黄底，系统提示居中。
@@ -2837,6 +2896,7 @@ document.addEventListener("click", (event) => {
 });
 
 function switchTab(name) {
+  closeChatZoom();
   if (name === "products" && state.tab === "chats") products.keys = state.account ? [state.account] : [];
   state.tab = name;
   document.querySelectorAll(".nav[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
