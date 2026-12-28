@@ -89,6 +89,7 @@ uv sync --locked --extra dev --group build
 | `data/monitored_profiles.json` | 勾选的监控窗口 |
 | `data/feishu-binding.json` | 本人飞书私聊绑定 |
 | `data/feishu-owner.json` | 扫码创建机器人的扫码人（自动绑定用） |
+| `data/feishu-products/<应用标识>.json` | 按飞书应用隔离的加密多维表格定位信息和创建进度，依赖本机与当前 Windows 用户 |
 | `data/logs/` | `bridge.log`、`worker-A*.log` 与最近一次后台启动输出 |
 
 另有窗口列表缓存、界面偏好、运行状态和锁文件。`data` 整体含密钥和私密数据，不要提交或外发；数据库与 WAL、`device.json`、`im_token.json` 不是缓存，不要为解决登录问题清空。备份或迁移先停服务再整体复制 `data`。

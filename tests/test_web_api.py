@@ -953,9 +953,9 @@ def wait_until(check):
 @pytest.fixture
 def feishu_calls(monkeypatch):
     """替换扫码注册、等待本人消息与机器人私聊，记录调用。"""
-    from goofish_bridge import feishu_adapter, feishu_register
+    from goofish_bridge import feishu_adapter, feishu_register, product_table
 
-    calls = SimpleNamespace(sent=[], waits=[], scanned=threading.Event(), reply=threading.Event(),
+    calls = SimpleNamespace(sent=[], waits=[], tables=[], scanned=threading.Event(), reply=threading.Event(),
                             result={"client_id": "cli_new", "client_secret": "new-secret-0123456789",
                                     "user_info": {"open_id": "ou_scan", "tenant_brand": "feishu"}})
 
@@ -978,6 +978,8 @@ def feishu_calls(monkeypatch):
         return True
 
     monkeypatch.setattr(feishu_register, "register_app", fake_register)
+    monkeypatch.setattr(product_table, "ensure_table",
+                        lambda client, path, owner: calls.tables.append((path.stem, owner)))
     monkeypatch.setattr(feishu_adapter, "wait_owner_message", fake_wait)
     monkeypatch.setattr(feishu_adapter, "send_text_direct", fake_send)
     return calls
@@ -998,6 +1000,7 @@ def test_feishu_register_then_auto_bind(server, tmp_path, feishu_env, feishu_cal
     assert server.post("/api/feishu/register/start", {}).status_code == 400
     feishu_calls.scanned.set()
     assert wait_register_state(server, "done") == {"state": "done", "error": "", "qr": "", "remaining": 0}
+    wait_until(lambda: feishu_calls.tables == [("cli_new", "ou_scan")])
     env = (tmp_path / ".env").read_text(encoding="utf-8")
     assert env == "FEISHU_APP_ID=cli_new\nFEISHU_APP_SECRET=new-secret-0123456789\n"
     assert json.loads((tmp_path / "feishu-owner.json").read_text(encoding="utf-8")) == {
@@ -1054,6 +1057,62 @@ def test_feishu_bind_preconditions_and_errors(server, tmp_path, feishu_env, feis
     assert server.post("/api/feishu/bind/confirm", {}).status_code == 404
     assert server.post("/api/feishu/unbind", {}).status_code == 404
     assert json.loads((tmp_path / "feishu-binding.json").read_text(encoding="utf-8"))["open_id"] == "ou_owner"
+
+
+def test_feishu_table_failure_does_not_block_binding(server, feishu_env, feishu_calls, monkeypatch):
+    from goofish_bridge import product_table
+
+    def denied(*args):
+        raise product_table.BitableError("请检查多维表格权限")
+
+    monkeypatch.setenv("FEISHU_ENABLED", "false")
+    monkeypatch.setattr(product_table, "ensure_table", denied)
+    server.alive = False
+    feishu_calls.scanned.set()
+    feishu_calls.reply.set()
+    server.post("/api/feishu/register/start", {})
+    wait_register_state(server, "done")
+    wait_bind_state(server, "done")
+    status = wait_state(server, "/api/feishu/products", "products", "error")
+    assert "权限" in status["error"] and not status["openable"]
+    assert server.get("/api/settings/feishu").json()["settings"]["binding"] == "ok"
+
+
+def test_feishu_products_independent_of_push(server, tmp_path, feishu_env, monkeypatch):
+    from goofish_bridge import feishu_adapter, product_table
+
+    url = "/api/feishu/products"
+    monkeypatch.setenv("FEISHU_ENABLED", "false")
+    assert server.get(url).json()["products"]["state"] == "unconfigured"
+    assert server.post(url + "/ensure", {}).status_code == 400
+    feishu_adapter.save_owner(tmp_path, "cli_app", "ou_owner")
+    release = threading.Event()
+
+    def fake_request(self, method, path, *, params=None, json=None):
+        if path == "/bitable/v1/apps":
+            assert release.wait(5)
+            return {"app": {"app_token": "hiddenBase"}}
+        if path.endswith("/members"):
+            assert json["member_id"] == "ou_owner"
+            return {}
+        if path.endswith("/tables"):
+            return {"items": []} if method == "GET" else {"table_id": "hiddenTable"}
+        if path.endswith("/fields"):
+            return {"items": product_table.FIELDS}
+        assert path.endswith("/records/search")
+        return {"items": [{"fields": {"商品名称": "测试商品", "比特窗口序号": 45}}]}
+
+    monkeypatch.setattr(product_table.Bitable, "request", fake_request)
+    assert server.post(url + "/ensure", {}).json()["products"]["state"] == "running"
+    assert server.post(url + "/ensure", {}).status_code == 400
+    assert server.post("/api/feishu/register/start", {}).status_code == 400
+    release.set()
+    status = wait_state(server, url, "products", "ready")
+    assert status["openable"] and "hidden" not in str(status)
+    assert server.post(url + "/preview", {}, token="wrong").status_code == 401
+    rows = server.post(url + "/preview", {}).json()["rows"]
+    assert rows[0]["fields"]["比特窗口序号"] == "45" and "hidden" not in str(rows)
+    assert server.get("/api/settings/feishu").json()["settings"]["enabled"] is False
 
 
 def test_feishu_register_busy_bridge_leaves_bind_error(server, tmp_path, feishu_env, feishu_calls, monkeypatch):

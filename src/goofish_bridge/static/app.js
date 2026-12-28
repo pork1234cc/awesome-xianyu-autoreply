@@ -1931,6 +1931,7 @@ document.querySelectorAll("[data-section]").forEach((button) => button.addEventL
   document.querySelectorAll("[data-panel]").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== section));
   if (section === "guide") showGuide(null);
   if (section === "ai") refreshLocalClis();
+  if (section === "products") refreshProducts();
 }));
 
 // 使用教程：每个 section 生成一张卡片；index 为 null 时回到卡片列表。
@@ -2320,6 +2321,7 @@ const feishu = { settings: null, bind: { state: "idle" }, register: { state: "id
 const FEISHU_STEPS = ["feishu-step-cred", "feishu-step-bind", "feishu-step-enable"];
 
 function renderFeishu(settings) {
+  if (feishu.settings?.app_id !== settings.app_id) resetProducts();
   feishu.settings = settings;
   $("feishu-form").enabled.checked = settings.enabled;
   $("feishu-app").textContent = settings.app_id ? `当前机器人：${settings.app_id}` : "";
@@ -2414,6 +2416,7 @@ async function refreshFeishu() {
     renderFeishu(settings);
     renderBind(bind);
     renderRegister(scan);
+    refreshProducts();
   } catch (error) { footNote($("feishu-form"), error.message, "bad"); }
 }
 
@@ -2444,6 +2447,134 @@ $("feishu-form").addEventListener("submit", async (event) => {
     refreshStatus();
   } catch (error) { footNote(form, error.message, "bad"); }
 });
+
+// 商品发布表独立于消息推送，只有手动读取才访问飞书商品记录。
+const products = { info: {}, rows: null, page: 0, timer: null, reading: false, generation: 0, request: 0 };
+
+function renderProducts() {
+  const info = products.info, state = info.state;
+  const list = $("products-list"), selector = $("products-window");
+  const labels = {
+    unconfigured: ["未连接飞书", "idle"], idle: ["待初始化", "warn"], running: ["正在准备", "warn"],
+    ready: ["已建表", "ok"], error: ["需检查", "bad"],
+  };
+  const [text, tone] = labels[state] || ["正在检查", "idle"];
+  $("products-state").className = "state " + tone;
+  $("products-state").textContent = text;
+  $("products-short-status").textContent = info.error || (state === "ready" ? "已创建，可独立读取" : text);
+  $("products-error").textContent = info.error || "";
+  const busy = products.reading || state === "running";
+  $("products-connect").classList.toggle("hidden", state !== "unconfigured");
+  $("products-ensure").classList.toggle("hidden", state === "unconfigured");
+  $("products-ensure").disabled = !state || busy;
+  $("products-open").disabled = !info.openable || busy;
+  $("products-read").disabled = state !== "ready" || busy;
+  $("products-read").textContent = products.reading ? "读取中…" : "读取预览";
+  selector.disabled = busy || !products.rows?.length;
+  $("products-pager").classList.add("hidden");
+  $("products-count").textContent = "仅读取预览，不会发布到闲鱼";
+  list.replaceChildren();
+  if (!products.rows?.length || state !== "ready" || busy) {
+    const notes = {
+      unconfigured: "先在飞书推送中扫码创建机器人和表格。", idle: "点击“检查并补齐”，为当前应用准备商品发布表。",
+      running: "正在检查商品发布表和字段…", error: "解决上方问题后，再点“检查并补齐”。",
+      ready: products.reading ? "正在从飞书读取商品…" : products.rows ? "表格暂无商品，请在飞书填写后重新读取。"
+        : "打开飞书表格填写商品，再点“读取预览”。",
+    };
+    list.append(h("p", { class: "product-empty" }, notes[state] || "正在检查表格状态…"));
+    return;
+  }
+  const rows = products.rows.filter(row => !selector.value || row.window === selector.value);
+  const size = Number($("products-size").value), pages = Math.max(1, Math.ceil(rows.length / size));
+  products.page = Math.max(0, Math.min(products.page, pages - 1));
+  const warnings = rows.filter(row => row.issues.length).length;
+  $("products-count").textContent = `已读取 ${rows.length} 件 · ${warnings} 件待检查`;
+  for (const { fields: f, issues, window: seq } of rows.slice(products.page * size, (products.page + 1) * size)) {
+    const title = f.商品名称 || f.宝贝描述 || "未填写商品名称";
+    const meta = [f.分类 || "未填分类", f.宝贝图片.length + " 张图", f.宝贝所在地 || "未填地点"].join(" · ");
+    const detail = h("div", { class: "product-detail" });
+    if (issues.length) detail.append(h("span", { class: "product-issues" }, issues.join("，")));
+    for (const [label, value] of Object.entries(f)) {
+      const display = Array.isArray(value) ? value.join("、") : typeof value === "boolean" ? (value ? "是" : "否") : value;
+      if (!display && ["宝贝视频", "原价", "邮费", "运费模板"].includes(label)) continue;
+      detail.append(h("span", { class: "muted" }, label), h("span", {}, display || (label === "服务" ? "未指定" : "—")));
+    }
+    list.append(h("details", { class: "product-row" },
+      h("summary", {},
+        h("span", { title: seq }, seq === "待核对" ? "待核对" : "窗口 " + seq),
+        h("span", { class: "product-title" }, h("b", { title }, title), h("span", { class: "muted", title: meta }, meta)),
+        h("span", { class: "product-price" }, f.价格 ? "¥" + f.价格 : "未填价格", h("span", { class: "muted" }, "库存 " + (f.库存 || "—"))),
+        h("span", { class: "state " + (issues.length ? "warn" : "ok") }, issues.length ? "待检查" : "已读取")), detail));
+  }
+  $("products-pager").classList.remove("hidden");
+  $("products-page").textContent = `第 ${products.page + 1} / ${pages} 页`;
+  $("products-total").textContent = `共 ${rows.length} 件`;
+  $("products-prev").disabled = !products.page;
+  $("products-next").disabled = products.page >= pages - 1;
+}
+
+function resetProducts() {
+  products.generation++;
+  products.reading = false;
+  products.rows = null;
+  products.page = 0;
+  $("products-window").replaceChildren(h("option", { value: "" }, "全部窗口"));
+}
+
+async function refreshProducts(ensure = false) {
+  const id = ++products.request;
+  clearTimeout(products.timer);
+  if (ensure) {
+    resetProducts();
+    products.info = { state: "running" };
+    renderProducts();
+  }
+  try {
+    const result = await (ensure ? api("/api/feishu/products/ensure", {}) : api("/api/feishu/products"));
+    if (id !== products.request) return;
+    products.info = result.products;
+    if (products.info.state !== "ready") resetProducts();
+    if (products.info.state === "running") products.timer = setTimeout(refreshProducts, 1200);
+    renderProducts();
+  } catch (error) {
+    if (id !== products.request) return;
+    products.info = { state: "error", error: error.message };
+    renderProducts();
+  }
+}
+
+$("products-go").onclick = () => document.querySelector('[data-section="products"]').click();
+$("products-connect").onclick = () => document.querySelector('[data-section="feishu"]').click();
+$("products-ensure").onclick = () => refreshProducts(true);
+$("products-open").onclick = async () => {
+  try { await api("/api/feishu/products/open", {}); }
+  catch (error) { $("products-error").textContent = error.message; }
+};
+$("products-read").onclick = async () => {
+  resetProducts();
+  const generation = products.generation;
+  products.reading = true;
+  renderProducts();
+  try {
+    const result = await api("/api/feishu/products/preview", {});
+    if (generation !== products.generation) return;
+    products.rows = result.rows.map(row => ({
+      ...row, window: /^[1-9]\d*$/.test(row.fields.比特窗口序号) ? row.fields.比特窗口序号 : "待核对",
+    }));
+    const windows = [...new Set(products.rows.map(row => row.window))].sort((a, b) => a.localeCompare(b, "zh", { numeric: true }));
+    for (const seq of windows) $("products-window").append(h("option", { value: seq }, seq === "待核对" ? seq : "窗口 " + seq));
+    products.reading = false;
+    renderProducts();
+  } catch (error) {
+    if (generation !== products.generation) return;
+    products.reading = false;
+    renderProducts();
+    $("products-error").textContent = error.message;
+  }
+};
+$("products-window").onchange = $("products-size").onchange = () => { products.page = 0; renderProducts(); };
+$("products-prev").onclick = () => { products.page--; renderProducts(); };
+$("products-next").onclick = () => { products.page++; renderProducts(); };
 
 // ---------- 运行状态弹层与导航 ----------
 document.querySelectorAll("[data-bridge]").forEach((button) => button.addEventListener("click", async () => {

@@ -43,6 +43,7 @@ from goofish_bridge.feishu_bind import FeishuBinder
 from goofish_bridge.feishu_register import FeishuRegistrar
 from goofish_bridge.lifecycle import evidence
 from goofish_bridge.messages import is_order_id
+from goofish_bridge.product_table import ProductTable
 from goofish_bridge.store import HUMAN_WAIT_SECONDS, PAUSE_FOREVER, check_sync_days
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -60,6 +61,8 @@ STORE_FREE_ROUTES = {("POST", "/api/ui/prefs"), ("POST", "/api/settings/test-bit
                      ("POST", "/api/feishu/bind/start"), ("POST", "/api/feishu/bind/cancel"),
                      ("GET", "/api/feishu/register"), ("POST", "/api/feishu/register/start"),
                      ("POST", "/api/feishu/register/cancel"),
+                     ("GET", "/api/feishu/products"), ("POST", "/api/feishu/products/ensure"),
+                     ("POST", "/api/feishu/products/preview"), ("POST", "/api/feishu/products/open"),
                      ("POST", "/api/knowledge/open"), ("POST", "/api/knowledge/import"),
                      # 同步商品先在请求线程访问比特窗口，入库再单独交给数据库线程。
                      ("POST", "/api/items/sync"), ("POST", "/api/items/open"),
@@ -128,7 +131,8 @@ class Api:
         self.root, self.config_raw, self.store, self.control = root, config_raw, store, control
         self.bridge_evidence = bridge_evidence
         self.feishu_binder = FeishuBinder(root, config_raw, busy=self._feishu_busy)
-        self.feishu_registrar = FeishuRegistrar(root, config_raw, on_created=self.feishu_binder.begin)
+        self.products = ProductTable(root, config_raw)
+        self.feishu_registrar = FeishuRegistrar(root, config_raw, on_created=self._feishu_created)
         # store_runner(call) 把读写数据库的处理交给 Store 所在线程；为空时在当前线程直接执行。
         self.store_runner = store_runner
         self.item_sync_lock = threading.Lock()
@@ -174,6 +178,10 @@ class Api:
             ("GET", "/api/feishu/register"): self.feishu_register,
             ("POST", "/api/feishu/register/start"): self.feishu_register_start,
             ("POST", "/api/feishu/register/cancel"): self.feishu_register_cancel,
+            ("GET", "/api/feishu/products"): self.product_status,
+            ("POST", "/api/feishu/products/ensure"): self.product_ensure,
+            ("POST", "/api/feishu/products/preview"): self.product_preview,
+            ("POST", "/api/feishu/products/open"): self.product_open,
             ("GET", "/api/bitbrowser/profiles"): self.bitbrowser_profiles,
             ("POST", "/api/bitbrowser/selection"): self.save_bitbrowser_selection,
             ("POST", "/api/knowledge/open"): self.open_knowledge,
@@ -565,10 +573,34 @@ class Api:
         return {"register": self.feishu_registrar.snapshot()}
 
     def feishu_register_start(self, query, body):
+        if self.products.running:
+            raise ValueError("正在准备商品发布表，请稍后再扫码")
         return {"register": self.feishu_registrar.start()}
 
     def feishu_register_cancel(self, query, body):
         return {"register": self.feishu_registrar.cancel()}
+
+    def _feishu_created(self):
+        # 商品表失败不能中断机器人绑定，两边可独立重试。
+        try:
+            self.products.start()
+        finally:
+            self.feishu_binder.begin()
+
+    def product_status(self, query, body):
+        return {"products": self.products.status()}
+
+    def product_ensure(self, query, body):
+        if self.feishu_registrar.snapshot()["state"] in {"starting", "waiting"}:
+            raise ValueError("请等待扫码完成")
+        return {"products": self.products.start()}
+
+    def product_preview(self, query, body):
+        return {"rows": self.products.preview()}
+
+    def product_open(self, query, body):
+        self.products.open()
+        return {}
 
     def test_bitbrowser(self, query, body):
         return local_settings.check_bitbrowser(body.get("bitbrowser_api_url"))

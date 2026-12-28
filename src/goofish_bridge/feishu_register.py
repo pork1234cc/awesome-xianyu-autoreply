@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
+import json
 import threading
 import time
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from goofish_bridge import feishu_adapter
 from goofish_bridge.config import feishu_enabled
@@ -14,20 +18,33 @@ from goofish_bridge.local_settings import write_env
 from goofish_bridge.network import NetworkProfile
 
 # 创建页预填值，用户可改。
-APP_PRESET = {"name": "闲鱼消息助手", "desc": "闲鱼客户消息推送与回复"}
+APP_PRESET = {"name": "闲鱼消息助手", "desc": "闲鱼客户消息推送与回复、商品发布表管理"}
+_sdk_lock = threading.Lock()
+
+
+def _table_qr(info):
+    """复制自 jxskill/feishu 的扫码增量权限编码。保留现有 SDK 的机器人模板。"""
+    parts = urlsplit(info["url"])
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    payload = json.dumps({"scopes": {"tenant": ["bitable:app"]}}, separators=(",", ":")).encode("utf-8")
+    query["addons"] = base64.urlsafe_b64encode(gzip.compress(payload, mtime=0)).decode("ascii").rstrip("=")
+    return {**info, "url": parts._replace(query=urlencode(query)).geturl()}
 
 
 def register_app(on_qr_code, cancel_event):
     """阻塞到扫码完成；SDK 内部用全局 requests，替换为直连。"""
     from lark_oapi.scene import registration
 
-    http = NetworkProfile().http()
-    registration.requests = SimpleNamespace(post=partial(http.post, timeout=15))
-    try:
-        return registration.register_app(on_qr_code, source="xianyureply", cancel_event=cancel_event,
-                                         app_preset=APP_PRESET)
-    finally:
-        http.close()
+    # 取消后旧轮询可能还在退出，不能与新一轮扫码交叉替换 SDK 的 requests。
+    with _sdk_lock, NetworkProfile().http() as http:
+        original = registration.requests
+        registration.requests = SimpleNamespace(post=partial(http.post, timeout=15))
+        try:
+            return registration.register_app(lambda info: on_qr_code(_table_qr(info)),
+                                             source="xianyureply", cancel_event=cancel_event,
+                                             app_preset=APP_PRESET)
+        finally:
+            registration.requests = original
 
 
 def qr_svg(url: str) -> str:
@@ -89,6 +106,8 @@ class FeishuRegistrar:
             open_id = (result.get("user_info") or {}).get("open_id")
             if not all(isinstance(value, str) and value for value in (app_id, secret, open_id)):
                 raise KeyError("client_id")
+            if result["user_info"].get("tenant_brand") == "lark":
+                error = "请使用飞书国内版账号重新扫码创建"
         except AppAccessDeniedError:
             error = "已在飞书中取消创建"
         except AppExpiredError:
@@ -100,6 +119,8 @@ class FeishuRegistrar:
             error = "飞书未返回完整的应用信息，请重新扫码创建"
         except requests.RequestException:
             error = "连接飞书失败，请检查网络后重试"
+        except ValueError:
+            error = "飞书扫码信息有误，请重新扫码创建"
         except Exception as exc:
             error = f"扫码创建失败：{type(exc).__name__}"
         with self.lock:
@@ -119,7 +140,8 @@ class FeishuRegistrar:
                 self.state, self.error, self.qr = "error", f"保存凭证失败：{exc}", ""
                 return
             self.state, self.error, self.qr = "done", "", ""
-        self.on_created()
+            # 在界面读到完成状态前先启动两个后台任务，防止轮询错过建表。
+            self.on_created()
 
     def cancel(self):
         with self.lock:
