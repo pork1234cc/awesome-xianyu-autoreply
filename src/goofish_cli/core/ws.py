@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable
@@ -87,23 +86,12 @@ def ack_diff_frame(mid: str, state: Any) -> dict[str, Any]:
 
 def sync_instruction(frame: dict[str, Any]) -> int | None:
     """官方网页对同步推送里的类型 1、2 重新查询位置，空数据包本身不是指令。"""
-    if frame.get("lwp") not in ("/s/sync", "/s/sync_failover"):
+    if frame.get("lwp") not in ("/s/sync", "/s/sync_failover", "/s/para", "/s/vulcan"):
         return None
     body = frame.get("body")
     extra = body.get("syncExtraType") if isinstance(body, dict) else None
     kind = extra.get("type") if isinstance(extra, dict) else None
     return kind if type(kind) is int and kind in (1, 2) else None
-
-
-async def heartbeat_loop(ws: ClientConnection, interval: float = 15.0) -> None:
-    """LWP /! 空心跳，默认 15s 一次。"""
-    while True:
-        try:
-            await ws.send(json.dumps({"lwp": "/!", "headers": {"mid": generate_mid()}}))
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"heartbeat send failed: {e}")
-            return
-        await asyncio.sleep(interval)
 
 
 def build_ack(msg: dict[str, Any]) -> dict[str, Any]:
@@ -156,8 +144,9 @@ def extract_push_messages(msg: dict[str, Any]) -> list[dict[str, Any]]:
     for item in data_list:
         if not isinstance(item, dict):
             continue
-        decoded = _decode_one(item.get("data", ""))
-        if decoded is not None:
+        data = item.get("data")
+        decoded = data if isinstance(data, dict) else _decode_one(data)
+        if isinstance(decoded, dict):
             out.append(decoded)
     return out
 

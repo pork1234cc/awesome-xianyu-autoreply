@@ -269,7 +269,7 @@ async def test_stop_during_catchup_exits_without_waiting_for_its_limit(monkeypat
 async def test_catchup_queue_runs_after_live_history_and_reports_gaps(monkeypatch):
     """启动补拉排队在后台逐个进行：实时补正文始终优先；跑完后有未补全才发提示。"""
     worker = worker_for_run()
-    worker.pending_history = {"live": "msg"}
+    worker.pending_history = {"live": {"msg"}}
     order = []
 
     async def catchup():
@@ -279,7 +279,7 @@ async def test_catchup_queue_runs_after_live_history_and_reports_gaps(monkeypatc
     async def read_history(cid, expected="", recovering=False):
         order.append((cid, recovering))
         if cid == "c1":
-            worker.pending_history["live2"] = "msg2"
+            worker.pending_history["live2"] = {"msg2"}
         return cid != "c2"
 
     async def observe(seconds):
@@ -302,7 +302,7 @@ async def test_catchup_queue_runs_after_live_history_and_reports_gaps(monkeypatc
 async def test_stop_during_notified_history_read_exits_promptly(monkeypatch):
     """轻量通知触发的单次补拉最长 30 秒，期间点停止同样要及时退出。"""
     worker = worker_for_run()
-    worker.pending_history = {"cid": "msg"}
+    worker.pending_history = {"cid": {"msg"}}
 
     async def catchup():
         pass

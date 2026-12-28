@@ -1611,13 +1611,15 @@ class Store:
         人工回复过的会话静默期改为 human_wait；消息之后已有人工回复则记 HUMAN_REPLIED。
         补拉消息（轻量通知后按 ID 补正文）发送于账号接入后且在 max_age 内的也算实时；接入前历史与积压不回复。"""
         now = time.time() if now is None else now
-        rows = self.db.execute("""SELECT i.*, COALESCE(s.manual_at,0) AS manual_at FROM inbox_messages i
+        # 补拉消息按实际消息时间参与连发合并，静默期仍从本机收齐消息时算起。
+        rows = self.db.execute(f"""SELECT i.*, COALESCE(s.manual_at,0) AS manual_at,
+          {_buyer_at("i")} AS buyer_at FROM inbox_messages i
           JOIN accounts a ON a.account_key=i.account_key
           LEFT JOIN auto_reply_log l ON l.inbox_message_id=i.id
           LEFT JOIN chat_state s ON s.account_key=i.account_key AND s.account_uid=i.account_uid AND s.cid=i.cid
           WHERE l.inbox_message_id IS NULL AND i.parse_state='OK'
             AND (i.offline=0 OR (i.source_time>=a.monitor_start AND i.source_time>=?))
-          ORDER BY i.received_at,i.rowid""", (now - max_age,)).fetchall()
+          ORDER BY buyer_at,i.received_at,i.rowid""", (now - max_age,)).fetchall()
         latest = {}
         with self.db:
             for row in rows:
@@ -1633,7 +1635,7 @@ class Store:
                 latest[chat] = row
             ready = []
             for row in latest.values():
-                if row["manual_at"] >= row["received_at"]:
+                if row["manual_at"] >= row["buyer_at"]:
                     self._log_auto_reply_locked(row, "skipped", "HUMAN_REPLIED", now=now)
                 elif row["received_at"] <= now - (human_wait if row["manual_at"] else quiet_seconds):
                     ready.append(dict(row))
@@ -1653,7 +1655,7 @@ class Store:
             raise ValueError("自动回复分段为空或过长")
         now = time.time() if now is None else now
         with self.db:
-            inbox = self.db.execute("SELECT * FROM inbox_messages WHERE id=? AND parse_state='OK'",
+            inbox = self.db.execute(f"SELECT *, {_buyer_at()} AS buyer_at FROM inbox_messages WHERE id=? AND parse_state='OK'",
                                     (inbox_id,)).fetchone()
             if not inbox:
                 raise ValueError("入站消息不存在或路由未验证")
@@ -1662,16 +1664,16 @@ class Store:
             if self.db.execute("SELECT 1 FROM auto_reply_log WHERE inbox_message_id=?", (inbox_id,)).fetchone():
                 return []
             key, uid, cid = inbox["account_key"], inbox["account_uid"], inbox["cid"]
-            newer = self.db.execute("""SELECT 1 FROM inbox_messages WHERE account_key=? AND account_uid=?
+            newer = self.db.execute(f"""SELECT 1 FROM inbox_messages WHERE account_key=? AND account_uid=?
               AND cid=? AND customer_uid=? AND parse_state='OK' AND id<>? AND item_card='' AND NOT is_notice(text)
-              AND (received_at>? OR (received_at=? AND rowid>(SELECT rowid FROM inbox_messages WHERE id=?)))
-              LIMIT 1""", (key, uid, cid, inbox["customer_uid"], inbox_id, inbox["received_at"],
+              AND ({_buyer_at()},received_at,rowid) > (?,?,(SELECT rowid FROM inbox_messages WHERE id=?))
+              LIMIT 1""", (key, uid, cid, inbox["customer_uid"], inbox_id, inbox["buyer_at"],
                            inbox["received_at"], inbox_id)).fetchone()
             state = self._chat_state(key, uid, cid)
             if state["paused_until"] > now:
                 self._log_auto_reply_locked(inbox, "skipped", "PAUSED", now=now)
                 return []
-            if state["manual_at"] >= inbox["received_at"]:
+            if state["manual_at"] >= inbox["buyer_at"]:
                 # AI 生成期间本人已人工回复，不再自动补发。
                 self._log_auto_reply_locked(inbox, "skipped", "HUMAN_REPLIED", now=now)
                 return []
@@ -1750,7 +1752,7 @@ class Store:
                 WHERE parse_state='OK' AND message_type!='card' AND (?='' OR account_key=?))),
           latest AS (
             SELECT i.*, ROW_NUMBER() OVER (PARTITION BY account_key,account_uid,cid,customer_uid
-                                           ORDER BY received_at DESC, rowid DESC) AS rank
+                                           ORDER BY {_buyer_at("i")} DESC, received_at DESC, rowid DESC) AS rank
               FROM inbox_messages i WHERE parse_state='OK' AND (?='' OR account_key=?)),
           own AS (
             SELECT account_key, account_uid, cid, customer_uid, text, created_at AS at, rowid AS rid FROM reply_tasks
@@ -1769,7 +1771,7 @@ class Store:
                  COALESCE(c.flag,'') AS customer_flag, COALESCE(c.note,'') AS customer_note,
                  CASE WHEN r.at>{_buyer_at("m")} THEN '我：' || r.text
                       WHEN m.message_type='card' THEN strip_markup(m.text) ELSE m.text END AS last_text,
-                 CASE WHEN r.at>{_buyer_at("m")} THEN r.at ELSE m.received_at END AS last_at,
+                 CASE WHEN r.at>{_buyer_at("m")} THEN r.at ELSE {_buyer_at("m")} END AS last_at,
                  a.name AS account_name,
                  COALESCE(s.item_id,'') AS item_id,
                  COALESCE(NULLIF(n.title,''),NULLIF(s.item_title,''),p.title,'') AS item_title,

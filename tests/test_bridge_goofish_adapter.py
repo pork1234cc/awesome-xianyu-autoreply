@@ -189,20 +189,96 @@ async def test_sync_ack_is_sent_after_registration_succeeds(monkeypatch):
     assert requests[-1]["body"] == [server.state], "不能用本机时间替代服务端位置"
 
 
-@pytest.mark.parametrize(("path", "kind"), [("/s/sync", 1), ("/s/sync_failover", 2)])
+@pytest.mark.parametrize(("path", "kind"), [
+    ("/s/sync", 1), ("/s/sync_failover", 2), ("/s/para", 1), ("/s/vulcan", 2),
+])
 async def test_online_sync_instruction_renews_position_without_reconnecting(monkeypatch, path, kind):
     server = SyncServer()
     async with sync_connection(monkeypatch, server) as client:
+        assert not client.recheck.is_set()
         server.confirmed.clear()
         server.state = {"topic": "sync", "pts": "0", "highPts": 0, "seq": 0, "extra": {"a": 1}}
         server.incoming.put_nowait({"lwp": path, "headers": {"mid": "refresh"},
                                    "body": {"syncExtraType": {"type": kind}}})
         await asyncio.wait_for(server.confirmed.wait(), 0.5)
         await client.wait_ready(0.5)
+        assert client.recheck.is_set()
         assert [f["body"] for f in server.sent if f.get("lwp") == "/r/SyncStatus/ackDiff"][-1] == [server.state]
         assert len(server.ack_replies) == 2
         assert sum(f.get("lwp") == "/reg" for f in server.sent) == 1
         assert any(f.get("code") == 200 and f["headers"]["mid"] == "refresh" for f in server.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "error"), [
+    ("/push/kickout", AuthRequiredError), ("/s/session/remove", ConnectionError),
+])
+async def test_terminal_push_invalidates_connection_and_pending_request(monkeypatch, path, error):
+    server = SyncServer()
+    async with sync_connection(monkeypatch, server) as client:
+        request = asyncio.create_task(client.request({"lwp": "/r/test", "headers": {"mid": "busy"}}))
+        await asyncio.sleep(0)
+        server.incoming.put_nowait({"lwp": path, "headers": {"mid": "terminal"}})
+        with pytest.raises(error):
+            await asyncio.wait_for(request, 0.5)
+        with pytest.raises(error):
+            await client.observe(0.5)
+        assert not client.ready.is_set()
+        assert not client.pending
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_requires_matching_response_despite_other_traffic(monkeypatch):
+    heartbeat = adapter.heartbeat_loop
+    server = SyncServer()
+    async with sync_connection(monkeypatch, server) as client:
+        async def short_heartbeat(client):
+            await heartbeat(client, interval=0.005, timeout=0.045)
+
+        task = asyncio.create_task(short_heartbeat(client))
+        try:
+            for _ in range(15):
+                await asyncio.sleep(0.005)
+                server.incoming.put_nowait({"lwp": "/s/para", "headers": {"mid": "typing"}})
+                if task.done():
+                    break
+            with pytest.raises(ConnectionError, match="心跳"):
+                await asyncio.wait_for(task, 0.3)
+            assert sum(f.get("lwp") == "/!" for f in server.sent) == 1
+            assert not client.pending
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_failure_ends_reader_after_previous_success(monkeypatch):
+    server = SyncServer()
+    client = adapter.ProbeConnection(None, None, "runtime")
+    client.mids = {"reg": "register"}
+    client.ws = server
+    await server.send(json.dumps({"lwp": "/reg", "headers": {"mid": "register"}}))
+    heartbeat = adapter.heartbeat_loop
+    monkeypatch.setattr(adapter, "heartbeat_loop", lambda c: heartbeat(c, interval=0.01, timeout=0.15))
+    send = server.send
+    beats = []
+
+    async def respond_once(raw):
+        await send(raw)
+        frame = json.loads(raw)
+        if frame.get("lwp") == "/!":
+            beats.append(frame)
+            response = {"headers": frame["headers"], "code": 200}
+            if len(beats) > 1:
+                response["lwp"] = "/s/para"
+            server.incoming.put_nowait(response)
+
+    server.send = respond_once
+    client.reader = asyncio.create_task(client.receive())
+    with pytest.raises(ConnectionError, match="心跳"):
+        await asyncio.wait_for(client.reader, 2)
+    assert len(beats) == 2
+    assert not client.ready.is_set() and not client.pending
 
 
 @pytest.mark.parametrize("state", [None, {}, [], {"pts": True}, {"pts": -1}, {"pts": "坏值"},
@@ -341,6 +417,7 @@ async def test_undecodable_push_is_logged_instead_of_silently_dropped(monkeypatc
         assert any("1 个数据项未能解析" in w and "ValueError" in w for w in warnings)
         assert not any("正文" in w and "不是JSON" in w for w in warnings), "警告不能包含正文"
         assert client.ws.sent[0]["headers"]["mid"] == "sync-1"
+        assert client.recheck.is_set()
     finally:
         client.reader.cancel()
         await asyncio.gather(client.reader, return_exceptions=True)

@@ -30,7 +30,7 @@ async def test_image_summary_triggers_history_fetch(monkeypatch):
     worker.key, worker.timezone = "A1", "UTC"
     await worker.decoded({"1": {}})
     assert seen == [image]
-    assert worker.pending_history == {"chat": "image-id"}
+    assert worker.pending_history == {"chat": {"image-id"}}
 
 
 @pytest.mark.asyncio
@@ -50,13 +50,14 @@ async def test_card_summary_triggers_history_fetch(monkeypatch, text):
         "text": text, "message_type": "text_or_summary", "parse_state": "OK",
     })
     await worker.decoded({"1": {}})
-    assert worker.pending_history == {"chat": "card-id"}
+    assert worker.pending_history == {"chat": {"card-id"}}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sender,state", [("seller", "OK"), ("buyer", "ERROR")])
 async def test_untrusted_or_self_card_does_not_trigger_history(monkeypatch, sender, state):
     worker = account_worker.Worker.__new__(account_worker.Worker)
+    worker.recheck = asyncio.Event()
     worker.recent_sends = []
     worker.key, worker.uid, worker.timezone = "A1", "seller", "UTC"
     worker.pending_history = {}
@@ -77,6 +78,7 @@ async def test_untrusted_or_self_card_does_not_trigger_history(monkeypatch, send
     })
     await worker.decoded({"1": {}})
     assert worker.pending_history == {}
+    assert worker.recheck.is_set() == (state == "ERROR")
     # 本人可信消息不补拉历史，但作为人工接管上报；不可信路由不上报。
     assert emitted == ([("takeover", {"cid": "chat", "source_message_id": "card-id", "text": "交易提醒"})]
                        if sender == "seller" else [])
@@ -118,7 +120,7 @@ async def test_own_echo_is_ignored_but_manual_app_message_triggers_takeover(monk
     # 本程序发的图片回显不补拉；本人在 App 发的图片只有摘要，补拉历史取图片地址。
     assert worker.pending_history == {}
     await own_push(monkeypatch, worker, "[图片]")
-    assert worker.pending_history == {"chat": "own-[图片]"}
+    assert worker.pending_history == {"chat": {"own-[图片]"}}
 
 
 @pytest.mark.asyncio
@@ -158,11 +160,48 @@ async def test_session_activation_reports_item_and_fetches_history():
 
     worker.emit = emit
     await worker.decoded(activation(title="耳机"))
-    assert worker.pending_history == {"chat": ""}
+    assert worker.pending_history == {"chat": set()}
     assert emitted == [("session_item", {"cid": "chat", "item_id": "1086704869812", "title": "耳机", "pic": ""}, True)]
     emitted.clear()
     await worker.decoded(activation(item_id="", outer="other@goofish", inner="other@goofish"))
-    assert worker.pending_history == {"chat": "", "other": ""} and emitted == []
+    assert worker.pending_history == {"chat": set(), "other": set()} and emitted == []
+
+
+@pytest.mark.asyncio
+async def test_multiple_hints_and_activation_preserve_every_id_across_history_pages(monkeypatch):
+    worker = account_worker.Worker.__new__(account_worker.Worker)
+    worker.key, worker.uid = "A1", "seller"
+    worker.pending_history, worker.seen_sources = {}, set()
+    now = int(time.time())
+    worker.positions, worker.checkpoints = {"chat": now}, {"chat": now - 90}
+    worker.message_floor, worker.last_history_request = now - 1800, 0
+    for mid in ["older", "newer", "newer"]:
+        await worker.decoded({"1": "chat@goofish", "2": 1, "3": mid})
+    await worker.decoded({"sessionId": "chat", "operation": {"sessionInfo": {"sessionId": "chat"}}})
+    await worker.decoded({"operation": {"sessionInfo": {"sessionId": "inner@goofish"}}})
+    assert worker.pending_history == {"chat": {"older", "newer"}, "inner": set()}
+
+    pages, received = iter([("newer", 10, 1), ("older", 30, 0)]), []
+
+    async def request(frame):
+        mid, age, more = next(pages)
+        model = {"message": {"cid": "chat", "messageId": mid, "createAt": (now - age) * 1000,
+                             "extension": {"senderUserId": "buyer"},
+                             "content": {"contentType": 1, "text": {"text": "咨询"}}}}
+        return {"code": 200, "body": {"hasMore": more, "nextCursor": 2, "userMessageModels": [model]}}
+
+    async def emit(kind, payload, durable=False):
+        if kind == "incoming":
+            received.append(payload["source_message_id"])
+
+    async def no_sleep(seconds):
+        pass
+
+    monkeypatch.setattr(account_worker.asyncio, "sleep", no_sleep)
+    worker.client, worker.emit = SimpleNamespace(request=request), emit
+    assert await worker.read_history("chat", worker.pending_history["chat"])
+    assert received == ["newer", "older"]
+    assert worker.checkpoints["chat"] == now - 90
 
 
 @pytest.mark.asyncio

@@ -25,13 +25,33 @@ from goofish_cli.core.ws import (
     extract_incoming_text,
     extract_meta_event,
     extract_push_messages,
-    heartbeat_loop,
     send_register,
     sync_instruction,
     sync_state_frame,
 )
 
 log = logging.getLogger("goofish_bridge")
+
+
+class ConnectionLimitError(ConnectionError):
+    """平台明确移除当前连接，等待本人核对，避免多端反复互踢。"""
+
+
+async def heartbeat_loop(client, interval=15, timeout=30):
+    """只以本次心跳的回包判断链路，输入状态和其他请求不能代替。"""
+    await client.registered.wait()
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            response = await client.request({"lwp": "/!", "headers": {"mid": generate_mid()}}, timeout)
+        except TimeoutError as exc:
+            raise ConnectionError("IM 心跳回包超时") from exc
+        if response.get("code") == 401:
+            raise AuthRequiredError("IM_401")
+        if response.get("code") == 403:
+            raise RiskControlError("IM 心跳被平台拒绝")
+        if response.get("code") != 200:
+            raise ConnectionError("IM 心跳回包异常")
 
 
 def send_frame(mid, client_uuid, cid, customer_uid, seller_uid, custom_type, payload):
@@ -72,7 +92,8 @@ def conversation_entries(body):
         single = conv.get("singleChatUserConversation") if isinstance(conv, dict) else None
         if not isinstance(single, dict):
             continue
-        cid = (single.get("singleChatConversation") or {}).get("cid")
+        chat = single.get("singleChatConversation")
+        cid = chat.get("cid") if isinstance(chat, dict) else None
         modified = single.get("modifyTime")
         if not isinstance(cid, str) or not isinstance(modified, (int, float)) or isinstance(modified, bool):
             continue
@@ -86,15 +107,17 @@ def conversation_entries(body):
 def undecoded_pushes(frame, decoded, limit=3):
     """同步帧里未能解析的数据项：返回（数量, 前几项的失败原因类型），不含正文。
 
-    解码依次尝试明文 JSON、base64、解密，全部失败时 extract_push_messages 静默丢弃，
-    对应消息就此缺失；只在有失败时逐项重试以取得原因，正常帧不额外解密。"""
-    try:
-        items = frame["body"]["syncPushPackage"]["data"]
-    except (KeyError, TypeError):
+    只在有失败时逐项重试以取得原因，正常帧不额外解密。"""
+    body = frame.get("body")
+    if not isinstance(body, dict) or "syncPushPackage" not in body:
         return 0, []
+    package = body["syncPushPackage"]
+    if not isinstance(package, dict):
+        return 1, ["同步包结构异常"]
+    items = package.get("data", [])
     if not isinstance(items, list):
-        return 0, []
-    failed = sum(isinstance(item, dict) for item in items) - len(decoded)
+        return 1, ["同步数据不是列表"]
+    failed = len(items) - len(decoded)
     if failed <= 0:
         return 0, []
     errors = []
@@ -102,6 +125,8 @@ def undecoded_pushes(frame, decoded, limit=3):
         if len(errors) >= limit or not isinstance(item, dict):
             continue
         data = item.get("data")
+        if isinstance(data, dict):
+            continue
         if not isinstance(data, str):
             errors.append("数据项不是字符串")
             continue
@@ -128,7 +153,7 @@ def normalize_id(value: str) -> str:
 
 
 class ProbeConnection:
-    def __init__(self, session, store: ProbeStore, channel: str, on_message=None, on_decoded=None):
+    def __init__(self, session, store: ProbeStore, channel: str, on_message=None, on_decoded=None, recheck=None):
         self.session = session
         self.store = store
         self.channel = channel
@@ -138,6 +163,7 @@ class ProbeConnection:
         self.ready = asyncio.Event()
         self.registered = asyncio.Event()
         self._sync_requested = asyncio.Event()
+        self.recheck = recheck if recheck is not None else asyncio.Event()
         self.reg_ok = False
         self.sync_ok = False
         self.vulcan_seen = False
@@ -153,7 +179,8 @@ class ProbeConnection:
         reading = asyncio.create_task(self._read_frames(frames))
         handling = asyncio.create_task(self._handle_frames(frames))
         syncing = asyncio.create_task(self._sync_loop())
-        tasks = (reading, handling, syncing)
+        heartbeat = asyncio.create_task(heartbeat_loop(self))
+        tasks = (reading, handling, syncing, heartbeat)
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             if syncing in done:
@@ -162,8 +189,12 @@ class ProbeConnection:
                 reading.result()
                 # 连接正常关闭：已收到的推送处理完再结束。
                 frames.put_nowait(None)
+            if heartbeat in done:
+                heartbeat.result()
+                raise ConnectionError("IM 心跳提前停止")
             await handling
         finally:
+            self.ready.clear()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -188,6 +219,7 @@ class ProbeConnection:
     async def _sync_loop(self):
         """单连接串行查询和确认位置。不能在读帧任务中等自己的回包，也不等业务入库。"""
         await self.registered.wait()
+        initial = True
         while True:
             # 确认阶段再收到指令时允许重新查询一次，持续循环则走外层重连退避。
             for _ in range(2):
@@ -206,6 +238,9 @@ class ProbeConnection:
                 log.warning("IM 连续要求重新同步，停止本轮查询")
                 raise ConnectionError("IM 连续要求重新同步，重新连接")
             self.sync_ok = True
+            if not initial:
+                self.recheck.set()
+            initial = False
             if self.vulcan_seen:
                 self.ready.set()
             log.info("IM 服务端同步位置已确认")
@@ -213,6 +248,7 @@ class ProbeConnection:
 
     async def _read_frames(self, frames):
         """只做轻量工作：更新活动时间、核对注册、交付请求回包，其余交给处理任务。"""
+        failure = ConnectionError("接收连接已关闭")
         try:
             async for raw in self.ws:
                 try:
@@ -223,6 +259,12 @@ class ProbeConnection:
                 # 畸形帧按连接故障重连；ValueError 在账号进程中表示身份冲突，会永久停止账号。
                 if not isinstance(frame, dict):
                     raise ConnectionError("服务端帧不是对象，重新连接")
+                if frame.get("lwp") == "/push/kickout":
+                    log.warning("IM 收到 /push/kickout，连接认证失效")
+                    raise AuthRequiredError("IM_KICKOUT")
+                if frame.get("lwp") == "/s/session/remove":
+                    log.warning("IM 收到 /s/session/remove，连接数受限")
+                    raise ConnectionLimitError("闲鱼连接数受限，请核对同一账号的其他连接后手动重新连接")
                 decoded = extract_push_messages(frame)
                 if decoded or str(frame.get("lwp", "")).startswith("/s/"):
                     # 只记服务端推送帧（心跳回包等不记），用于排查连接在线却收不到推送。
@@ -230,7 +272,8 @@ class ProbeConnection:
                              len(decoded))
                 failed, errors = undecoded_pushes(frame, decoded)
                 if failed:
-                    log.warning("推送帧 %s 有 %s 个数据项未能解析（%s），对应消息可能缺失，需补拉或到闲鱼核对",
+                    self.recheck.set()
+                    log.warning("推送帧 %s 有 %s 个数据项未能解析（%s），已请求核对会话",
                                 frame.get("lwp", ""), failed, "、".join(errors) or "原因未知")
                 self.frames += 1
                 mid = (frame.get("headers") or {}).get("mid")
@@ -254,13 +297,18 @@ class ProbeConnection:
                 if self.reg_ok and self.sync_ok and self.vulcan_seen:
                     self.ready.set()
                 future = self.pending.get(mid)
-                if future is not None and not future.done():
+                if future is not None and not future.done() and "code" in frame and not str(frame.get("lwp", "")).startswith("/s/"):
                     future.set_result(frame)
                 frames.put_nowait((frame, decoded))
+        except (AuthRequiredError, ConnectionLimitError, RiskControlError) as exc:
+            # 同时在补查或发送时，也要把真正的退出原因交给账号进程。
+            failure = exc
+            raise
         finally:
+            self.ready.clear()
             for future in self.pending.values():
                 if not future.done():
-                    future.set_exception(ConnectionError("接收连接已关闭"))
+                    future.set_exception(failure)
 
     async def _handle_frames(self, frames):
         """按到达顺序处理推送；必须持久化成功才能 ACK。"""
@@ -331,7 +379,7 @@ class ProbeConnection:
 
 
 @asynccontextmanager
-async def connection(session, store: ProbeStore, channel: str, on_message=None, on_decoded=None):
+async def connection(session, store: ProbeStore, channel: str, on_message=None, on_decoded=None, recheck=None):
     guard.check()
     with guard.watch():
         token = await asyncio.to_thread(get_access_token, session)
@@ -340,19 +388,17 @@ async def connection(session, store: ProbeStore, channel: str, on_message=None, 
         WS_URL, additional_headers=_handshake_headers(session),
         ping_interval=None, max_size=4 * 1024 * 1024, open_timeout=15,
     ) as ws:
-        client = ProbeConnection(session, store, channel, on_message, on_decoded)
+        client = ProbeConnection(session, store, channel, on_message, on_decoded, recheck)
         client.ws = ws
         client.mids = {"reg": await send_register(ws, session, token)}
         client.reader = asyncio.create_task(client.receive())
-        heartbeat = asyncio.create_task(heartbeat_loop(ws))
         try:
             await client.wait_registered()
             await client.wait_ready()
             yield client
         finally:
-            for task in (heartbeat, client.reader):
-                task.cancel()
-            await asyncio.gather(heartbeat, client.reader, return_exceptions=True)
+            client.reader.cancel()
+            await asyncio.gather(client.reader, return_exceptions=True)
 
 
 async def probe_watch(session, store, seconds=60):

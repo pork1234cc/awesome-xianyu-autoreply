@@ -26,6 +26,7 @@ from goofish_bridge.account import (
 from goofish_bridge.bitbrowser_cookie import BitBrowserError
 from goofish_bridge.config import AccountPaths, Config
 from goofish_bridge.goofish_adapter import (
+    ConnectionLimitError,
     connection,
     conversation_entries,
     conversation_frame,
@@ -90,6 +91,16 @@ HISTORY_TIMEOUT = 60
 # 会话列表被流控时 body 里的业务码；沿用开源实现（zhinianboke/xianyu-auto-reply）的退避重试。
 FLOW_CONTROL_CODE = "400600001"
 FLOW_CONTROL_BACKOFF = 2
+ONLINE_CHECK_INTERVAL = 45
+ONLINE_OVERLAP = 90
+RECHECK_COOLDOWN = 10
+HISTORY_RETRY_LIMIT = 3
+
+
+def next_check_time(now, phase):
+    """同一台机器各进程共用单调时钟，慢启动和重连后仍落回自己的时间槽。"""
+    earliest = now + 15
+    return earliest + (phase * ONLINE_CHECK_INTERVAL - earliest) % ONLINE_CHECK_INTERVAL
 
 
 CONSIGN_API = "mtop.taobao.idle.logistic.consign.dummy"
@@ -128,12 +139,14 @@ def consign_failure(exc, attempted):
 def auth_error_summary(exc):
     """仅保留白名单错误码，避免把 Cookie、地址和协议正文写入日志。"""
     codes = ("FAIL_SYS_SESSION_EXPIRED", "FAIL_SYS_TOKEN_EXOIRED", "FAIL_SYS_TOKEN_EMPTY",
-             "FAIL_SYS_ILLEGAL_ACCESS", "FAIL_SYS_USER_VALIDATE", "RGV587_ERROR", "IM_401")
+             "FAIL_SYS_ILLEGAL_ACCESS", "FAIL_SYS_USER_VALIDATE", "RGV587_ERROR", "IM_401", "IM_KICKOUT")
     code = next((code for code in codes if code in str(exc)), "")
     return type(exc).__name__ + (f":{code}" if code else "")
 
 
 class Worker:
+    poll_phase = 0.0
+
     def __init__(self, config, key, commands, events, stop, initial):
         self.config, self.key = config, key
         self.commands, self.events, self.stop = commands, events, stop
@@ -145,6 +158,7 @@ class Worker:
         self.sending = None
         self.consigning = None
         self.pending_history = {}
+        self.poll_phase = initial.get("poll_phase", 0.0)
         self.catchup_queue, self.catchup_stats = [], {}
         self.reconnect_since = initial.get("reconnect_since")
         self.positions = {r["cid"]: r["watermark"] for r in initial["positions"]}
@@ -184,13 +198,15 @@ class Worker:
         if event is None:
             return
         await self.emit("incoming", event, durable=True)
+        if event.get("parse_state") == "ERROR":
+            return
         if event.get("order_id") and event.get("cid"):
             # 订单卡片里的订单号只记录到会话上，供本人手动发货时带出，不触发任何发货动作。
             await self.emit("session_order", {"cid": event["cid"], "order_id": event["order_id"],
                                               "item_id": "" if event.get("item_shared") else event.get("item_id", ""),
                                               "source": "card"}, durable=True)
         if event.get("source_message_id"):
-            self.seen_sources.add(event["source_message_id"])
+            self.seen_sources.add((event.get("cid"), event["source_message_id"]))
             if len(self.seen_sources) > 4000:
                 self.seen_sources.clear()
         if event.get("cid") and event.get("source_time"):
@@ -208,6 +224,21 @@ class Worker:
                 return True
         return False
 
+    def _need_history(self, cid, source=None):
+        """合并同一会话的所有待核对编号，激活通知不得抹掉已有编号。"""
+        try:
+            cid = normalize_id(cid)
+        except ValueError:
+            self.recheck.set()
+            return
+        if cid not in self.pending_history and len(self.pending_history) >= 100:
+            self.recheck.set()
+            logging.getLogger("goofish_bridge").warning("账号 %s 实时补拉队列已满，改由在线核对", self.key)
+            return
+        pending = self.pending_history.setdefault(cid, set())
+        if isinstance(source, str) and source:
+            pending.add(source)
+
     async def decoded(self, raw):
         # 每条推送记一行分类与标识（不记正文），用于排查“在线却收不到消息”。
         log = logging.getLogger("goofish_bridge")
@@ -216,6 +247,9 @@ class Worker:
             log.info("账号 %s 推送：消息 cid=%s 消息ID=%s 本人=%s 解析=%s 类型=%s", self.key, event.get("cid"),
                      event.get("source_message_id"), event.get("customer_uid") == self.uid,
                      event.get("parse_state"), event.get("message_type"))
+            if event.get("parse_state") == "ERROR":
+                # 未核实路由仍按原规则记录异常，不用其中的会话号发起查询。
+                self.recheck.set()
             own_reply = (event.get("customer_uid") == self.uid and event.get("parse_state") == "OK"
                          and event.get("cid") and not self._is_echo(event["cid"], event["text"]))
             if own_reply:
@@ -233,19 +267,21 @@ class Worker:
                               and (event.get("needs_history") or event["text"] in CARD_SUMMARIES | {"[图片]"}))
                 if wanted:
                     # 图片、订单和系统卡片的轻量摘要均按同一源消息 ID 补拉正文。
-                    self.pending_history[event["cid"]] = event.get("source_message_id") or ""
+                    self._need_history(event["cid"], event.get("source_message_id"))
             return
         meta = extract_meta_event(raw)
         if meta and meta["event"] == "new_msg":
             log.info("账号 %s 推送：新消息通知 cid=%s 消息ID=%s", self.key, meta.get("cid"), meta.get("msg_id"))
-            if meta.get("msg_id") not in self.seen_sources:
-                self.pending_history[meta["cid"]] = meta.get("msg_id", "")
+            if (meta["cid"], meta.get("msg_id")) not in self.seen_sources:
+                self._need_history(meta["cid"], meta.get("msg_id"))
             return
         operation = raw.get("operation")
-        if isinstance(operation, dict) and raw.get("sessionId"):
-            log.info("账号 %s 推送：会话激活 cid=%s", self.key, normalize_id(raw["sessionId"]))
+        if isinstance(operation, dict):
+            info = operation.get("sessionInfo")
+            cid = raw.get("sessionId") or (info.get("sessionId") if isinstance(info, dict) else None)
+            log.info("账号 %s 推送：会话激活", self.key)
             # 会话激活只能提供 CID，绝不把商品卖家 ID 当作客户。
-            self.pending_history[normalize_id(raw["sessionId"])] = ""
+            self._need_history(cid)
             # 买家从商品页进入聊天时，商品只出现在会话激活事件里，交给主进程记到会话上。
             item = session_item(raw)
             if item:
@@ -254,13 +290,11 @@ class Worker:
             if order:
                 await self.emit("session_order", order, durable=True)
         elif isinstance(raw.get("1"), dict):
+            self.recheck.set()
             log.info("账号 %s 推送：无法识别 键=%s", self.key, sorted(map(str, raw))[:10])
             await self.emit("notice", "收到暂不支持解析的闲鱼事件，请到闲鱼核对。", durable=True)
         else:
             log.info("账号 %s 推送：其他 键=%s", self.key, sorted(map(str, raw))[:10])
-        if len(self.pending_history) > 100:
-            self.pending_history.clear()
-            await self.emit("notice", "补拉会话超过本轮 100 个上限，补拉未完整，请到闲鱼核对。", durable=True)
 
     async def _report_own_history(self, event):
         """补录本人的文字、图片和商品分享，不接管，也不把订单通知当成本人回复。"""
@@ -278,7 +312,7 @@ class Worker:
             payload["item_card"] = event["item_card"]
         await self.emit("history_reply", payload, durable=True)
 
-    async def read_history(self, cid, expected="", recovering=False):
+    async def read_history(self, cid, expected=(), recovering=False):
         positions = self.checkpoints if recovering else self.positions
         start = positions.get(cid, self.message_floor)
         if recovering and self.reconnect_since is not None:
@@ -287,18 +321,19 @@ class Worker:
         checkpoint = self.checkpoints.get(cid, self.message_floor)
         newest = checkpoint
         cursor, seen, complete = 9007199254740991, set(), False
-        matched = not expected
+        missing = {expected} if isinstance(expected, str) and expected else set(expected or ())
         reason = "历史达到页数上限"
         try:
             async with asyncio.timeout(HISTORY_TIMEOUT):
                 for _page in range(HISTORY_MAX_PAGES):
-                    await asyncio.sleep(max(0, 1 - (time.monotonic() - self.last_history_request)))
-                    self.last_history_request = time.monotonic()
-                    response = await self.client.request(history_frame(generate_mid(), cid, cursor, 20))
+                    response = await self._history_request(history_frame(generate_mid(), cid, cursor, 20))
                     if response.get("code") != 200:
                         reason = f"历史查询被拒绝（代码 {response.get('code')}）"
                         break
-                    body = response.get("body") or {}
+                    body = response.get("body") if isinstance(response.get("body"), dict) else {}
+                    if body.get("code") == FLOW_CONTROL_CODE or body.get("degradeFailover") == 1:
+                        reason = "历史查询被流控或降级"
+                        break
                     models = history_models(body)
                     if not isinstance(models, list):
                         reason = "历史正文结构未知"
@@ -306,17 +341,18 @@ class Worker:
                     oldest = time.time()
                     for model in reversed(models):
                         event = from_history(model, self.key, self.uid)
-                        if event["source_message_id"] == expected:
-                            matched = True
+                        wanted = (event["cid"] == cid and event["parse_state"] == "OK"
+                                  and event["source_message_id"] in missing)
+                        if wanted:
+                            missing.remove(event["source_message_id"])
                         if event["source_time"] is not None:
                             oldest = min(oldest, event["source_time"])
                             if event["cid"] == cid and event["parse_state"] == "OK":
                                 newest = max(newest, event["source_time"])
-                        if (event["source_time"] is None or event["source_time"] >= since
-                                or event["source_message_id"] == expected):
+                        if event["source_time"] is None or event["source_time"] >= since or wanted:
                             await self.ingest(event)
                             await self._report_own_history(event)
-                    if body.get("hasMore") == 0 or (models and oldest < since):
+                    if body.get("hasMore") == 0 or (not missing and models and oldest < since):
                         complete, reason = True, ""
                         break
                     cursor = body.get("nextCursor")
@@ -327,7 +363,7 @@ class Worker:
                     await asyncio.sleep(1)
         except TimeoutError:
             reason = "历史补拉超时"
-        if not matched:
+        if missing:
             complete, reason = False, "轻量通知对应正文未补齐"
         # 实时补正文只查了最新几条时，不能据此确认之前的缺口已经补齐。
         if complete and not recovering and since > checkpoint:
@@ -341,19 +377,28 @@ class Worker:
             self.checkpoints[cid] = newest
         return complete
 
-    async def _list_chats(self, limit, found):
+    async def _history_request(self, frame):
+        """列表和正文串行限速，认证错误与连接故障交给账号主循环。"""
+        await asyncio.sleep(max(0, 1 - (time.monotonic() - self.last_history_request)))
+        self.last_history_request = time.monotonic()
+        response = await self.client.request(frame)
+        if response.get("code") == 401:
+            raise AuthRequiredError("IM_401")
+        if response.get("code") == 403:
+            raise RiskControlError("IM 历史查询被平台拒绝")
+        return response
+
+    async def _list_chats(self, limit, found, since=None):
         """从新到旧翻页，将每页会话及时写进 found，返回未取全的原因。"""
         cursor, seen, retries = 9007199254740991, set(), 0
         while True:
-            await asyncio.sleep(max(0, 1 - (time.monotonic() - self.last_history_request)))
-            self.last_history_request = time.monotonic()
             try:
-                response = await self.client.request(conversation_frame(generate_mid(), cursor, CATCHUP_PAGE_SIZE))
+                response = await self._history_request(conversation_frame(generate_mid(), cursor, CATCHUP_PAGE_SIZE))
             except TimeoutError:
                 return "会话列表查询超时"
             body = response.get("body") if isinstance(response.get("body"), dict) else {}
             if body.get("code") == FLOW_CONTROL_CODE:
-                if retries >= 2:
+                if since is not None or retries >= 2:
                     return "会话列表被流控"
                 retries += 1
                 await asyncio.sleep(FLOW_CONTROL_BACKOFF * retries)
@@ -366,9 +411,12 @@ class Worker:
             retries = 0
             for cid, modified in entries:
                 found[cid] = max(found.get(cid, 0), modified)
-            if (not body.get("hasMore") or any(modified < self.monitor_start for _, modified in entries)
+            floor = self.monitor_start if since is None else since
+            if (not body.get("hasMore") or any(modified < floor for _, modified in entries)
                     or sum(modified >= self.monitor_start for modified in found.values()) > limit):
                 return ""
+            if since is not None and (len(seen) + 1) * CATCHUP_PAGE_SIZE >= limit:
+                return "在线核对达到分页上限"
             cursor = body.get("nextCursor")
             if not isinstance(cursor, (str, int)) or cursor in seen:
                 return "会话列表游标异常"
@@ -391,6 +439,7 @@ class Worker:
                         api="mtop.taobao.idlemessage.pc.session.sync", data={"fetchNum": 50}, version="3.0")
         except (TimeoutError, requests.Timeout):
             session_gap = "补拉会话发现超时"
+        self.listed_times = found.copy()
         listed = len(found)
         now = time.time()
         for item in (raw.get("data") or {}).get("sessions") or []:
@@ -440,6 +489,94 @@ class Worker:
                                       f"{reason}，请到闲鱼核对。", durable=True)
         else:
             logging.getLogger("goofish_bridge").info("账号 %s %s补拉完成 %s 个会话", self.key, phase, stats["total"])
+        self.reconnect_since = None
+
+    async def _check_online(self):
+        """只在原连接分页核对活跃会话。完整补拉检查点由历史查询单独维护。"""
+        forced = self.recheck.is_set()
+        self.recheck.clear()
+        started = time.time()
+        since = max(self.monitor_start, self.checked_at - ONLINE_OVERLAP)
+        limit = int((self.config.raw.get("recovery") or {}).get("catchup_max_chats", CATCHUP_MAX_CHATS))
+        found = {}
+        try:
+            async with asyncio.timeout(20):
+                gap = await self._list_chats(limit, found, since)
+        except TimeoutError:
+            gap = "在线核对超时"
+        now = time.monotonic()
+        self.next_check = next_check_time(now, self.poll_phase)
+        self.check_after = now + RECHECK_COOLDOWN if forced else now
+        log = logging.getLogger("goofish_bridge")
+        if gap:
+            log.warning("账号 %s 在线核对未完成：%s", self.key, gap)
+            if forced:
+                self.recheck.set()
+            self.check_after = self.next_check
+        else:
+            self.checked_at = started
+        # 实时推送可能已先到，不能用最新收信时间替代上次列表快照。
+        due = {}
+        for cid, modified in found.items():
+            previous = self.listed_times.get(cid, self.checkpoints.get(cid, 0))
+            if modified > self.monitor_start and (modified > previous or (forced and modified >= since)):
+                due[cid] = modified
+        if forced and not gap:
+            # 同步重置或坏包时，列表也可能暂时滞后。
+            for cid, at in self.positions.items():
+                if at >= since:
+                    due[cid] = max(due.get(cid, 0), at)
+        for cid in sorted(due, key=due.get, reverse=True):
+            if len(self.online_queue) >= limit:
+                log.warning("账号 %s 在线核对待补会话达到上限 %s，留待下轮核对", self.key, limit)
+                break
+            self.online_queue[cid] = due[cid]
+            if cid in found:
+                self.listed_times[cid] = found[cid]
+        if forced or due:
+            log.info("账号 %s 在线核对：%s，发现 %s 个会话，待查 %s 个",
+                     self.key, "异常恢复" if forced else "定时", len(found), len(due))
+
+    async def _process_history(self, cid):
+        """实时摘要、在线核对和启动补拉合并为一次查询，失败时保留编号并退避。"""
+        startup = cid in self.catchup_queue
+        online = cid in self.online_queue
+        modified = self.online_queue.get(cid)
+        expected = self.pending_history.pop(cid, set())
+        attempt = 0
+        if cid in self.history_retries:
+            saved, attempt, _ = self.history_retries[cid]
+            expected.update(saved)
+        complete = False
+        try:
+            if startup or online or attempt:
+                complete = await self.until_stopped(self.read_history(cid, expected, recovering=True))
+            else:
+                complete = await self.until_stopped(self.read_history(cid, expected))
+        finally:
+            # 列表先更新、历史仍返回空页或旧正文时，给服务端一次追平机会。
+            lagging = (complete and modified and not attempt
+                       and modified > self.checkpoints.get(cid, 0) + 2)
+            if complete and not lagging:
+                self.history_retries.pop(cid, None)
+            else:
+                # 查询期间到达的新通知仍留在 pending_history，不能被本次结果覆盖。
+                retry_at = float("inf")
+                if attempt < HISTORY_RETRY_LIMIT:
+                    retry_at = time.monotonic() + ONLINE_CHECK_INTERVAL * 2 ** attempt
+                elif attempt == HISTORY_RETRY_LIMIT:
+                    logging.getLogger("goofish_bridge").warning(
+                        "账号 %s 补拉连续失败，保留待补编号，等会话更新或重连再查", self.key)
+                self.history_retries[cid] = (expected, attempt + 1, retry_at)
+        self.online_queue.pop(cid, None)
+        if startup:
+            if complete:
+                self.catchup_stats["complete"] += 1
+            self.catchup_queue.remove(cid)
+            if self.catchup_queue:
+                await self.client.observe(1)
+            elif not self.stop.is_set():
+                await self._catchup_finished()
 
     async def send(self, task):
         state, server_id, error = "FAILED", "", ""
@@ -655,6 +792,7 @@ class Worker:
         return False
 
     async def run(self):
+        self.online_queue, self.history_retries = {}, {}
         pump = asyncio.create_task(self.command_loop())
         avatars = asyncio.create_task(self.avatar_loop())
         attempt = 0
@@ -664,12 +802,17 @@ class Worker:
                     await self.emit("state", {"state": "STARTING" if attempt == 0 else "RECONNECTING"})
                     if self.sending and not self.sending.done():
                         await asyncio.shield(self.sending)
-                    async with connection(self.session, None, "runtime", on_decoded=self.decoded) as client:
+                    self.recheck = asyncio.Event()
+                    async with connection(self.session, None, "runtime", on_decoded=self.decoded,
+                                          recheck=self.recheck) as client:
                         self.client = client
                         await self.emit("state", {"state": "ONLINE"})
                         self.online_since = time.monotonic()
                         attempt = 0
+                        self.checked_at = time.time()
                         await self.until_stopped(self.catchup())
+                        self.next_check = next_check_time(time.monotonic(), self.poll_phase)
+                        self.check_after = 0.0
                         while not self.stop.is_set():
                             if self.manual_pause:
                                 while not self.stop.is_set():
@@ -688,25 +831,24 @@ class Worker:
                             if pump.done():
                                 await pump
                                 raise RuntimeError("账号命令通道已停止")
+                            now = time.monotonic()
+                            if now >= self.next_check or (self.recheck.is_set() and now >= self.check_after):
+                                await self.until_stopped(self._check_online())
+                                continue
+                            for cid, (_, _, retry_at) in self.history_retries.items():
+                                if now >= retry_at:
+                                    self.online_queue.setdefault(cid, None)
                             if self.pending_history:
-                                cid, expected = self.pending_history.popitem()
-                                if cid not in self.catchup_queue:
-                                    await self.until_stopped(self.read_history(cid, expected))
-                                    continue
-                                # 同一会话只查一次。用完整检查点补到断线前，不能让新摘要先推进检查点。
+                                await self._process_history(next(iter(self.pending_history)))
+                            elif self.online_queue:
+                                await self._process_history(next(iter(self.online_queue)))
                             elif self.catchup_queue:
-                                cid, expected = self.catchup_queue[0], ""
+                                await self._process_history(self.catchup_queue[0])
                             else:
                                 await client.observe(0.5)
-                                continue
-                            if await self.until_stopped(self.read_history(cid, expected, recovering=True)):
-                                self.catchup_stats["complete"] += 1
-                            # 请求返回后再出队，连接中断时留给下一轮重试。
-                            self.catchup_queue.remove(cid)
-                            if self.catchup_queue:
-                                await client.observe(1)
-                            elif not self.stop.is_set():
-                                await self._catchup_finished()
+                except ConnectionLimitError as exc:
+                    await self.pause("STOPPED", str(exc))
+                    break
                 except AuthRequiredError as exc:
                     # 上次上线后稳定满 AUTH_RECOVERY_WINDOW 才从头计间隔；恢复后很快又失效（含上线前失效）继续加长。
                     stable = (self.online_since is not None

@@ -393,12 +393,14 @@ def _run_locked(config, keys, stop_file, test_customer, duration, evidence=None,
         if runtime is None:
             print("飞书已关闭，只用本地界面与自动回复。", flush=True)
 
+        poll_phases = {key: index / len(keys) for index, key in enumerate(keys)}
+
         def start_worker(key):
             channels[key] = ctx.Queue(maxsize=128)
             stops[key] = ctx.Event()
             # 同步天数内活跃的会话才补拉；会话内从保留天数下限补拉完整消息，入库时另有同样的过滤。
             initial = {"monitor_start": store.history_floor(), "message_floor": store.message_floor(),
-                       "positions": store.sync_positions(key),
+                       "positions": store.sync_positions(key), "poll_phase": poll_phases[key],
                        "reconnect_since": reconnect_since.pop(key, None),
                        "bitbrowser_detail": bitbrowser_details.pop(key, None), "own_avatar_due": store.own_avatar_due(key)}
             process = ctx.Process(target=worker_main, name=f"goofish-{key}",

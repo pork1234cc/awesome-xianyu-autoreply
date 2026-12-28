@@ -120,6 +120,32 @@ def test_pending_ignores_history_and_marks_stale(store):
     assert decision(store, history) is None
 
 
+@pytest.mark.parametrize("already_queued", [True, False])
+def test_late_online_history_never_replaces_newer_question(store, already_queued):
+    live = incoming(store, "newer", "什么时候发货", received=1000)
+    if already_queued:
+        assert store.enqueue_auto_reply(live, ["今天发"], "keyword", now=1006)
+    missed = store.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id="missed",
+                               customer_uid="buyer", cid="chat", text="在吗", source_time=990,
+                               received_at=1045, parse_state="OK", message_type="text", offline=True))
+    assert store.list_chats()[0]["last_text"] == "什么时候发货"
+    if not already_queued:
+        assert [r["id"] for r in store.pending_auto_replies(now=1055)] == [live]
+        assert store.enqueue_auto_reply(live, ["今天发"], "keyword", now=1055)
+    assert store.enqueue_auto_reply(missed, ["在的"], "keyword", now=1056) == []
+    assert decision(store, missed) == ("skipped", "SUPERSEDED")
+    assert store.db.execute("SELECT count(*) FROM reply_tasks").fetchone()[0] == 1
+
+
+def test_online_recovery_respects_manual_reply_after_original_message(store):
+    store.mark_manual("A1", "uid-a", "chat", "人工回复", now=1000)
+    missed = store.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id="missed",
+                               customer_uid="buyer", cid="chat", text="在吗", source_time=990,
+                               received_at=1045, parse_state="OK", message_type="text", offline=True))
+    assert store.pending_auto_replies(now=1110, human_wait=60) == []
+    assert decision(store, missed) == ("skipped", "HUMAN_REPLIED")
+
+
 def test_pending_includes_fresh_history_after_bind(store):
     """轻量通知只能靠补拉拿到正文：接入后 5 分钟内发出的补拉消息照常自动回复，接入前历史与积压不回复。"""
     before_bind = store.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id="b1", customer_uid="buyer",

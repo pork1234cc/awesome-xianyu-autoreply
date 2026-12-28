@@ -43,7 +43,16 @@ def test_only_explicit_sync_instructions_trigger_a_position_query():
     for body in (None, [], {}, {"syncPushPackage": {"data": []}}, {"syncExtraType": []},
                  {"syncExtraType": {"type": True}}, {"syncExtraType": {"type": 3}}):
         assert sync_instruction({"lwp": "/s/sync", "body": body}) is None
-    assert sync_instruction({"lwp": "/s/para", "body": {"syncExtraType": {"type": 1}}}) is None
+    for path in ("/s/para", "/s/vulcan"):
+        assert sync_instruction({"lwp": path, "body": {"syncExtraType": {"type": 1}}}) == 1
+        assert sync_instruction({"lwp": path, "body": {}}) is None
+    assert sync_instruction({"lwp": "/!", "body": {"syncExtraType": {"type": 1}}}) is None
+
+
+def test_object_push_decodes_without_accepting_json_scalars():
+    payload = {"sessionId": "chat"}
+    assert extract_push_messages(_wrap(payload)) == [payload]
+    assert extract_push_messages(_wrap("123")) == []
 
 
 def test_incoming_text_new_format():

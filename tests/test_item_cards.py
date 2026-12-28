@@ -117,7 +117,7 @@ async def test_link_title_fetches_same_message_before_using_item_id(store):
     worker.emit = emit
     worker.client = SimpleNamespace(request=request)
     await worker.decoded(push)
-    assert worker.pending_history == {"chat": "source"}
+    assert worker.pending_history == {"chat": {"source"}}
     assert not store.delivery_item("A1", "seller", "chat")
     assert not store.chat_transcript("A1", "chat", "buyer")[0].get("item_card")
     assert not store.pending_auto_replies(now=time.time() + 10)
