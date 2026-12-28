@@ -20,15 +20,21 @@ CARD_SUMMARIES = ITEM_SUMMARIES | frozenset({
     "[我已拍下，待付款]", "[我已付款，等待你发货]", UNSUPPORTED_TEXT,
 })
 _NOTICE_PATTERN = re.compile(r"\[[^\[\]]{1,200}\]")
+LINK_PREFIX = "[链接]"
 PRICE = re.compile(r"\d{1,9}(\.\d{1,2})?")
 
 
+def is_link_summary(text):
+    """闲鱼分享消息的推送摘要为「[链接]」加截断标题，链接也可能指向非商品。"""
+    return isinstance(text, str) and text.lstrip().startswith(LINK_PREFIX)
+
+
 def is_notice(text):
-    """整条被方括号包住的内容（闲鱼系统提示、卡片摘要、纯表情）不是买家提问，不自动回复也不进 AI 上下文。
+    """方括号提示、纯表情和待补拉的分享摘要不作为买家提问，不自动回复也不进 AI 上下文。
 
     2026-11-20 真机：我方回复提到价格后，闲鱼会以买家 UID 推送“[不想宝贝被砍价?设置不砍价回复  ]”。
     """
-    return isinstance(text, str) and bool(_NOTICE_PATTERN.fullmatch(text.strip()))
+    return isinstance(text, str) and (is_link_summary(text) or bool(_NOTICE_PATTERN.fullmatch(text.strip())))
 
 
 _MARKUP_TAG = re.compile(r"</?[A-Za-z][^<>]{0,4000}>")
@@ -498,6 +504,11 @@ def from_push(decoded, key, uid):
     if identity and (not isinstance(identity, str) or identity.removesuffix("@goofish") != sender):
         item["parse_state"] = "ERROR"
         item["text"] = "消息发送者字段不一致，请到闲鱼核对。"
+    if is_link_summary(summary):
+        # 实测 reminderUrl.itemId 是进入聊天时的商品，真正分享的商品要从同源历史的 itemCard 读取。
+        item["item_id"] = ""
+        item["needs_history"] = True
+        return item
     _message_item(item, ext)
     if item["item_id"] and isinstance(summary, str) and summary in ITEM_SUMMARIES:
         item.update(item_card=_shared_snapshot(item), item_shared=True)
@@ -546,7 +557,9 @@ def from_history(model, key, uid, offline=True):
             # 可用来显示商品，不能据此确定订单的发货商品。
             event.update(item_id=card["item_id"], item_shared=True, item_title=card["title"], item_pic=card["pic"])
             return event
-    _message_item(event, ext, payload if isinstance(payload, dict) else None)
+    # 通用链接同样可能带原会话的编号。未取到原生商品卡片时，只采纳正文里的分享目标。
+    share = is_link_summary(ext.get("reminderContent"))
+    _message_item(event, {} if share else ext, payload if isinstance(payload, dict) else None)
     if image_url and event["parse_state"] == "OK":
         event["image_url"] = image_url
     # 只从卡片取订单号：买家手打的文字（contentType 1）即使含链接也不识别。

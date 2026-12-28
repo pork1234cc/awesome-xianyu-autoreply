@@ -39,8 +39,10 @@ from goofish_bridge.media import MediaError, prepare_image
 from goofish_bridge.messages import (
     CARD_SUMMARIES,
     ITEM_SUMMARIES,
+    LINK_PREFIX,
     from_history,
     from_push,
+    is_link_summary,
     is_order_id,
     item_card_payload,
     profile_avatar,
@@ -198,7 +200,7 @@ class Worker:
         echo = text.rstrip("…. ")
         for index, (sent_cid, sent_text, _) in enumerate(self.recent_sends):
             if sent_cid == cid and (sent_text == text or (echo and sent_text.startswith(echo))
-                                    or (sent_text == "[商品卡片]" and text in ITEM_SUMMARIES)):
+                                    or (is_link_summary(sent_text) and text in ITEM_SUMMARIES)):
                 del self.recent_sends[index]
                 return True
         return False
@@ -221,7 +223,8 @@ class Worker:
             if event["message_type"] == "text_or_summary" and event.get("parse_state", "OK") == "OK" and event.get("cid"):
                 if own_reply:
                     # 本人在 App 发的图片或宝贝只有摘要，补拉后再显示主图和商品详情。
-                    wanted = event["text"] == "[图片]" or event["text"] in ITEM_SUMMARIES
+                    wanted = (event["text"] == "[图片]" or event["text"] in ITEM_SUMMARIES
+                              or is_link_summary(event["text"]))
                 else:
                     wanted = (event.get("customer_uid") != self.uid
                               and (event.get("needs_history") or event["text"] in CARD_SUMMARIES | {"[图片]"}))
@@ -419,9 +422,9 @@ class Worker:
                 raise MediaError("图片资源标识缺失，请重新选择图片")
             guard.check()
             limiter.check("message.write")
-            payload = {"contentType": 1, "text": {"text": task["text"]}}
             if kind == "item":
                 payload = item_card_payload(json.loads(task["item_card"]))
+                echo = LINK_PREFIX + payload["itemCard"]["item"]["title"]
             elif kind == "image":
                 async with self.http_lock:
                     uploaded = await asyncio.to_thread(prepare_image, self.config, self.session, task)
@@ -432,10 +435,13 @@ class Worker:
                     raise ConnectionError("图片上传后监听连接不可用，未发送")
                 guard.check()
                 payload = {"contentType": 2, "image": {"pics": [{"type": 0, **uploaded}]}}
+                echo = "[图片]"
+            else:
+                payload = {"contentType": 1, "text": {"text": task["text"]}}
+                echo = task["text"]
             frame = send_frame(task["request_id"], task["client_uuid"], cid, customer, self.uid,
                                payload["contentType"], payload)
             # 发送前登记，回显可能早于确认回包到达。
-            echo = {"image": "[图片]", "item": "[商品卡片]"}.get(kind, task["text"])
             self.recent_sends.append((cid, echo, time.monotonic()))
             attempted = True
             ack = await self.client.request(frame)

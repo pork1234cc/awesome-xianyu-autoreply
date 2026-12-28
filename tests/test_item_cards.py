@@ -95,6 +95,48 @@ def test_full_share_corrects_conversation_hint_and_keeps_snapshot(store):
     assert store.chat_transcript("A1", "chat", "buyer", limit=0) == []
 
 
+async def test_link_title_fetches_same_message_before_using_item_id(store):
+    """实时摘要只带原会话商品，补拉正文才有买家分享的商品。"""
+    ext = {"reminderContent": "[链接]二年级数学", "reminderUrl": "fleamarket://message_chat?itemId=123"}
+    push = push_with(ext)
+    history = card_history({"contentType": 7, "itemCard": {"item": {
+        "itemId": "456", "title": "二年级数学课件", "mainPic": "http://img.alicdn.com/test.jpg", "price": "¥5.90"}}}, ext)
+    history["message"]["messageId"] = push["1"]["3"]
+    worker = account_worker.Worker.__new__(account_worker.Worker)
+    worker.key, worker.uid, worker.recent_sends = "A1", "seller", []
+    worker.positions, worker.checkpoints, worker.pending_history, worker.seen_sources = {}, {}, {}, set()
+    worker.message_floor = worker.last_history_request = 0
+
+    async def request(frame):
+        return {"code": 200, "body": {"hasMore": 0, "userMessageModels": [history]}}
+
+    async def emit(kind, payload, durable=False):
+        if kind == "incoming":
+            store.ingest(payload)
+
+    worker.emit = emit
+    worker.client = SimpleNamespace(request=request)
+    await worker.decoded(push)
+    assert worker.pending_history == {"chat": "source"}
+    assert not store.delivery_item("A1", "seller", "chat")
+    assert not store.chat_transcript("A1", "chat", "buyer")[0].get("item_card")
+    assert not store.pending_auto_replies(now=time.time() + 10)
+    assert await worker.read_history(*worker.pending_history.popitem())
+    row, = store.chat_transcript("A1", "chat", "buyer")
+    assert row["item_card"] == {"item_id": "456", "title": "二年级数学课件", "pic": PIC,
+                                "sync_pic": PIC, "price": "5.90"}
+    assert not store.delivery_item("A1", "seller", "chat")
+
+
+def test_link_label_is_not_proof_of_an_item():
+    ext = {"reminderContent": "[链接]店铺活动", "reminderUrl": "fleamarket://message_chat?itemId=123"}
+    push = from_push(push_with(ext), "A1", "seller")
+    assert push.get("needs_history") and not push["item_id"]
+    history = from_history(card_history({"contentType": 6, "title": "店铺活动"}, ext), "A1", "seller")
+    assert not history.get("item_card") and not history["item_id"]
+    assert not from_push(push_with({"reminderContent": "请发[链接]给我"}), "A1", "seller").get("needs_history")
+
+
 def test_only_current_account_listed_items_can_be_sent(store, tmp_path):
     api = Api(tmp_path, {}, store, None)
     store.save_item_note("789", "资料", "手填", "A1", "2")
@@ -149,6 +191,10 @@ async def test_real_queue_and_native_frame_with_mock_connection(store, monkeypat
     payload = json.loads(base64.b64decode(frame["content"]["custom"]["data"]))
     assert payload == {"contentType": 7, "itemCard": {"itemTip": "我想要", "item": {
         "itemId": "123", "title": "语文", "mainPic": PIC, "price": "¥9.90"}}}
+    sent_echo = worker.recent_sends[0]
+    assert not worker._is_echo("chat", "[链接]数学")
+    assert worker._is_echo("chat", "[链接]语…")
+    worker.recent_sends.append(sent_echo)
     assert worker._is_echo("chat", "[宝贝]")
     # 同一条回推可能比发送结果先到，补齐服务端编号后只能显示一个气泡。
     store.record_app_reply("A1", "seller", "chat", "server-id", "[卡片消息]")
