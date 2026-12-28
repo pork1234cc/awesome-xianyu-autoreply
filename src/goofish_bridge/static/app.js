@@ -345,6 +345,7 @@ function renderHeadSwitch(toggle, account, field) {
 function renderListHead() {
   const status = state.status;
   const account = state.account ? accountOf(state.account) : null;
+  $("shop-refunds").classList.toggle("hidden", !account);
   if (account) {
     const current = accountState(account, status);
     $("list-title").textContent = account.name;
@@ -1099,8 +1100,10 @@ function renderShipOrder(chat) {
   if ($("ship-text").value !== text) $("ship-text").value = text;
   const buyer = ship.role === "buyer";
   const blocked = ["退款中", "已关闭", "已发货", "交易成功"].includes(stage);
-  $("ship-button").classList.toggle("hidden", buyer);
-  $("ship-text-row").classList.toggle("hidden", buyer);
+  const refunding = !buyer && stage === "退款中" && !!order;
+  $("order-refund").classList.toggle("hidden", !refunding);
+  $("ship-button").classList.toggle("hidden", buyer || refunding);
+  $("ship-text-row").classList.toggle("hidden", buyer || refunding);
   $("ship-button").disabled = buyer || blocked || !number || ["DONE", "QUEUED", "DISPATCHING"].includes(shipment?.state);
   if ($("ship-button").disabled) resetShipButton();
   if (buyer) renderShipStatus(null, "", "你是买家，不用发货");
@@ -1158,6 +1161,126 @@ async function refreshShipment(chat) {
     renderShipOrder(chat);
   } catch (error) { setMessage(error.message, true); }
 }
+
+// 退款只在本人查看时查询。弹窗锁定店铺和订单，不跟随会话轮询切换。
+let refundView = null;
+function refundStatus(message, level = "muted") {
+  $("refund-status").className = level;
+  $("refund-status").textContent = message;
+}
+
+function openRefunds(account, order = "") {
+  if (!account || !accountOf(account)) return;
+  refundView = { account, order, busy: false, rows: [] };
+  $("refund-shop").textContent = accountName(account);
+  $("refund-shop").title = accountName(account);
+  $("refund-dialog").showModal();
+  loadRefunds();
+}
+
+async function loadRefunds() {
+  const view = refundView;
+  if (!view || view.busy) return;
+  view.busy = true;
+  $("refund-refresh").disabled = true;
+  $("refund-heading").textContent = view.order ? "订单退款" : "店铺退款";
+  $("refund-list").replaceChildren();
+  refundStatus("正在查询闲鱼退款记录…");
+  try {
+    const result = await api("/api/refunds", { account: view.account, order_id: view.order });
+    if (refundView !== view) return;
+    view.rows = result.refunds;
+    view.more = result.more;
+    renderRefunds(view);
+  } catch (error) {
+    if (refundView === view) refundStatus(error.message, "bad");
+  } finally {
+    view.busy = false;
+    if (refundView === view) $("refund-refresh").disabled = false;
+  }
+}
+
+function refundEntry(row) {
+  const fields = [["订单号", row.order_id], ["退款单号", row.refund_id], ["申请时间", row.created],
+                  ["申请原因", row.reason || "未填写"], ["退款状态", row.status]];
+  return h("section", { class: "refund-entry" },
+    h("div", { class: "share-head" }, h("strong", { class: "refund-title", title: row.title }, row.title),
+      h("strong", { class: "refund-amount" }, "¥" + row.amount)),
+    h("dl", { class: "refund-info" }, fields.flatMap(([key, text]) => [h("dt", {}, key), h("dd", {}, text)])));
+}
+
+function renderRefunds(view) {
+  $("refund-heading").textContent = view.order ? "订单退款" : "店铺退款";
+  const messages = [];
+  if (!view.rows.length) messages.push(view.order ? "近期记录中未找到该订单的退款，请在闲鱼核对。" : "暂无退款记录。");
+  if (view.more) messages.push("仅显示闲鱼退款管理首页的记录，更早的申请请在闲鱼查看。");
+  refundStatus(messages.join(" "));
+  $("refund-list").replaceChildren(...view.rows.map((row) => {
+    const box = refundEntry(row);
+    if (row.confirmation) {
+      box.append(h("div", { class: "actions" }, h("span", { class: "muted" }, row.hint),
+        h("button", { type: "button", class: "btn danger", onclick: () => confirmRefund(view, row) }, "同意退款")));
+    } else if (row.eligible) {
+      box.append(h("span", { class: "muted" }, "已进入退款流程，请在闲鱼核对结果。"));
+    }
+    return box;
+  }));
+}
+
+function confirmRefund(view, row) {
+  if (view !== refundView || view.busy) return;
+  $("refund-heading").textContent = "确认仅退款";
+  refundStatus("");
+  const box = refundEntry(row);
+  const back = h("button", { type: "button", class: "btn", onclick: () => renderRefunds(view) }, "取消");
+  const approve = h("button", { type: "button", class: "btn danger", onclick: () => submitRefund(view, row) },
+                    "确认退回 ¥" + row.amount);
+  box.append(h("div", { class: "notice" }, "确认后款项将退给买家，无法撤回。如需支付宝核验，请在闲鱼窗口完成。"),
+             h("div", { class: "actions" }, back, approve));
+  $("refund-list").replaceChildren(box);
+  back.focus();
+}
+
+async function submitRefund(view, row) {
+  if (view !== refundView || view.busy) return;
+  view.busy = true;
+  view.submitting = true;
+  $("refund-close").disabled = $("refund-refresh").disabled = true;
+  $("refund-list").replaceChildren(refundEntry(row));
+  refundStatus("正在核对最新申请并打开闲鱼确认窗口…");
+  try {
+    const result = await api("/api/refunds/agree", { account: view.account, order_id: row.order_id,
+      refund_id: row.refund_id, amount: row.amount, confirmation: row.confirmation, confirmed: true });
+    if (result.state === "DONE") {
+      $("refund-heading").textContent = "退款成功";
+      $("refund-list").replaceChildren(refundEntry({ ...row, status: "退款成功" }));
+      refundStatus("闲鱼已确认退款成功。", "ok");
+    } else if (result.state === "VERIFY") {
+      $("refund-heading").textContent = "等待核验";
+      refundStatus("请在比特浏览器的闲鱼窗口完成支付宝核验和确认，再点「刷新」核对结果。", "notice");
+    } else {
+      refundStatus("结果待确认，请在闲鱼核对，切勿重复提交。", "bad");
+    }
+  } catch (error) {
+    refundStatus(error.message + " 请先在闲鱼核对结果。", "bad");
+  } finally {
+    view.busy = view.submitting = false;
+    $("refund-close").disabled = $("refund-refresh").disabled = false;
+  }
+}
+
+$("shop-refunds").addEventListener("click", () => openRefunds(state.account));
+$("order-refund").addEventListener("click", () => {
+  const number = $("ship-order").value.trim();
+  if (state.current && state.ship.chat === chatKey(state.current) && state.ship.role !== "buyer"
+      && state.ship.orders.some((o) => o.order_id === number && o.stage === "退款中")) {
+    openRefunds(state.current.account_key, number);
+  }
+});
+$("refund-refresh").addEventListener("click", loadRefunds);
+$("refund-close").addEventListener("click", () => $("refund-dialog").close());
+$("refund-dialog").addEventListener("cancel", (event) => { if (refundView?.submitting) event.preventDefault(); });
+$("refund-dialog").addEventListener("close", () => { refundView = null; $("refund-list").replaceChildren(); });
 
 // ---------- 商品 ----------
 // 优先显示订单号输入框当前订单的商品；订单未关联商品或订单号为手填时，退回会话当前商品。

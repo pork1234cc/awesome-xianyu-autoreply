@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -31,6 +31,7 @@ from goofish_bridge import (
     local_settings,
     media,
     monitor_selection,
+    refunds,
     ui_prefs,
 )
 from goofish_bridge.ai_client import AiError, AiSettings
@@ -40,6 +41,7 @@ from goofish_bridge.config import FEISHU_ENABLED_ENV, feishu_enabled, reply_ttl
 from goofish_bridge.feishu_bind import FeishuBinder
 from goofish_bridge.feishu_register import FeishuRegistrar
 from goofish_bridge.lifecycle import evidence
+from goofish_bridge.messages import is_order_id
 from goofish_bridge.store import HUMAN_WAIT_SECONDS, PAUSE_FOREVER, check_sync_days
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -60,6 +62,7 @@ STORE_FREE_ROUTES = {("POST", "/api/ui/prefs"), ("POST", "/api/settings/test-bit
                      ("POST", "/api/knowledge/open"), ("POST", "/api/knowledge/import"),
                      # 同步商品先在请求线程访问比特窗口，入库再单独交给数据库线程。
                      ("POST", "/api/items/sync"), ("POST", "/api/items/open"),
+                     ("POST", "/api/refunds"), ("POST", "/api/refunds/agree"),
                      # 整理要调用模型、采纳要写知识库文件；读写数据库的部分单独交给数据库线程。
                      ("POST", "/api/knowledge/organize"), ("POST", "/api/knowledge/adopt")}
 # 第一次整理只看最近 30 天的记录。
@@ -128,6 +131,9 @@ class Api:
         # store_runner(call) 把读写数据库的处理交给 Store 所在线程；为空时在当前线程直接执行。
         self.store_runner = store_runner
         self.item_sync_lock = threading.Lock()
+        # 每个店铺只保留最近一批预览，确认后失效。退款与同步商品共用比特窗口锁。
+        self.refund_previews = {}
+        self.refund_submitted = set()
         self.routes = {
             ("GET", "/api/status"): self.status, ("POST", "/api/bridge"): self.bridge,
             ("GET", "/api/chats"): self.chats, ("GET", "/api/transcript"): self.transcript,
@@ -149,6 +155,8 @@ class Api:
             ("POST", "/api/items/sync"): self.sync_items,
             ("POST", "/api/items/open"): self.open_item,
             ("GET", "/api/orders"): self.orders, ("POST", "/api/ship"): self.ship,
+            ("POST", "/api/refunds"): self.list_refunds,
+            ("POST", "/api/refunds/agree"): self.agree_refund,
             ("POST", "/api/reply-image"): self.reply_image,
             ("GET", "/api/share-items"): self.share_items,
             ("POST", "/api/reply-item"): self.reply_item,
@@ -330,6 +338,52 @@ class Api:
         order_id = str(body["order_id"]).strip()
         return {"shipment": self.store.request_shipment(body["account"], body["cid"], order_id,
                                                         str(body.get("trade_text") or ""))}
+
+    def list_refunds(self, query, body):
+        key, order = body["account"], body.get("order_id", "")
+        if order != "" and not is_order_id(order):
+            raise ValueError("请核对退款订单号")
+        if not self.item_sync_lock.acquire(blocking=False):
+            raise ValueError("正在使用比特窗口，请稍后再查。")
+        try:
+            uid = self._run(lambda: self._uid(key))
+            self.refund_previews.pop(key, None)
+            rows, more = refunds.query(self.root, self.config_raw, key, uid, order)
+            tickets, entries = {}, []
+            for row in rows:
+                if order and row.order_id != order:
+                    raise ValueError(refunds.CHANGED)
+                ticket = ""
+                if row.eligible and (uid, row.refund_id) not in self.refund_submitted:
+                    ticket = secrets.token_urlsafe(24)
+                    tickets[ticket] = row
+                entries.append({**asdict(row), "confirmation": ticket})
+            self.refund_previews[key] = (uid, time.monotonic() + 300, tickets)
+            return {"refunds": entries, "more": more}
+        finally:
+            self.item_sync_lock.release()
+
+    def agree_refund(self, query, body):
+        if body.get("confirmed") is not True:
+            raise ValueError("请先核对退款信息并确认退款。")
+        if not self.item_sync_lock.acquire(blocking=False):
+            raise ValueError("正在使用比特窗口，请稍后重新查询退款。")
+        try:
+            key = body["account"]
+            uid, expires, tickets = self.refund_previews.get(key, (None, 0, {}))
+            ticket = body.get("confirmation")
+            row = tickets.get(ticket)
+            if (not row or time.monotonic() >= expires or self._run(lambda: self._uid(key)) != uid
+                    or (uid, row.refund_id) in self.refund_submitted
+                    or (body.get("order_id"), body.get("refund_id"), body.get("amount"))
+                    != (row.order_id, row.refund_id, row.amount)):
+                raise ValueError("退款确认已失效或信息不符，请重新查询。")
+            del tickets[ticket]
+            state = refunds.agree(self.root, self.config_raw, key, uid, row)
+            self.refund_submitted.add((uid, row.refund_id))
+            return {"state": state}
+        finally:
+            self.item_sync_lock.release()
 
     def resume(self, query, body):
         self.store.resume_chat(body["account"], self._uid(body["account"]), body["cid"])

@@ -48,6 +48,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6l-6 6 6 6M18 6l-6 6 6 6"/></svg></button>
             <h1 id="list-title">全部账号</h1>
             <span id="list-state" class="state idle"></span>
+            <button type="button" id="shop-refunds" class="link hidden" aria-haspopup="dialog">店铺退款</button>
           </div>
           <div class="head-switches">
             <label id="list-switch" class="switch"><input type="checkbox" id="list-auto"> <span>自动回复</span></label>
@@ -101,6 +102,7 @@
               <label id="ship-number" class="kv-label">订单号 <input id="ship-order" class="field" inputmode="numeric" maxlength="25" placeholder="自动识别或手动填写"></label>
               <label id="ship-text-row" class="kv-label">发货说明 <textarea id="ship-text" class="field" rows="3" maxlength="200" placeholder="选填，如网盘链接"></textarea></label>
               <button id="ship-button" type="submit" class="btn primary">无需物流发货</button>
+              <button id="order-refund" type="button" class="btn hidden" aria-haspopup="dialog">查看退款</button>
               <span id="ship-status" class="muted"></span>
             </form>
           </div>
@@ -489,6 +491,7 @@
                   <ul>
                     <li>点左侧店铺看这个账号的会话，点<b>店铺账号</b>看全部账号。有新消息还没看的会话排在前面。</li>
                     <li>会话列表上方可以按买家昵称搜索，按订单状态筛选。</li>
+                    <li>卖家在退款中的订单上点<b>查看退款</b>，或选中左侧店铺后点<b>店铺退款</b>查看近期申请。核对店铺、订单、金额和原因后点<b>同意退款</b>，再次确认后由闲鱼处理。如需支付宝核验，在比特窗口中完成，再点<b>刷新</b>核对。结果不明时请勿重复提交。</li>
                     <li>输入框里 Enter 发送，Shift+Enter 换行。发图片：点图片按钮、Ctrl+V 粘贴截图，或把图片拖进聊天区，支持 PNG、JPG。</li>
                     <li>点输入框下方的<b>发送商品</b>，按标题或商品 ID 搜索，核对店铺和买家后点<b>发送</b>。列表使用当前店铺最近同步的在售商品，首次使用或上下架后请点<b>同步商品</b>。商品单独发送，保留输入框里的文字和图片。</li>
                     <li>点击聊天记录里的商品卡片，用当前店铺的比特窗口打开详情。右键可选择<b>使用系统浏览器打开</b>或<b>复制商品链接</b>。</li>
@@ -644,6 +647,20 @@
         <button value="delete" class="btn danger">确认删除</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="refund-dialog" aria-labelledby="refund-heading">
+    <div class="share-head">
+      <h3 id="refund-heading">店铺退款</h3>
+      <button id="refund-close" type="button" class="icon-btn" aria-label="关闭退款">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="share-head">
+      <strong id="refund-shop"></strong>
+      <button id="refund-refresh" type="button" class="btn sm">刷新</button>
+    </div>
+    <div id="refund-status" role="status"></div>
+    <div id="refund-list"></div>
   </dialog>
   <dialog id="item-dialog">
     <form id="item-form" method="dialog">

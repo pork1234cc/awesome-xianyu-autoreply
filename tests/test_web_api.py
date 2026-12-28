@@ -467,6 +467,46 @@ def test_opening_chat_marks_it_read(server, tmp_path):
     assert server.post("/api/chats/read", {"account": "A1"}).status_code == 400
 
 
+def test_refund_requires_matching_single_use_confirmation(server, monkeypatch):
+    from goofish_bridge import refunds
+
+    row = refunds.Refund("7000001", "8000002", "345", "测试商品", "3.20", "协商一致", "昨天", "待处理", "", True)
+    requests_made = []
+    monkeypatch.setattr(refunds, "query", lambda *args: ([row], False))
+    monkeypatch.setattr(refunds, "agree", lambda *args: requests_made.append(args) or "DONE")
+    path = "/api/refunds/agree"
+    assert server.post(path, {"account": "A1"}).status_code == 400
+    assert server.post("/api/refunds", {"account": "A1"}, token="").status_code == 401
+    result = server.post("/api/refunds", {"account": "A1"}).json()
+    entry, = result["refunds"]
+    assert entry["amount"] == "3.20" and entry["confirmation"]
+    valid = {"account": "A1", "order_id": row.order_id, "refund_id": row.refund_id,
+             "amount": row.amount, "confirmation": entry["confirmation"], "confirmed": True}
+    for change in ({"amount": "0.01"}, {"refund_id": "8000003"}, {"order_id": "9000004"},
+                   {"account": "A2"}, {"confirmed": "true"}, {"confirmation": ""}):
+        assert server.post(path, {**valid, **change}).status_code == 400
+    assert not requests_made
+    assert server.post(path, valid).json()["state"] == "DONE"
+    assert server.post(path, valid).status_code == 400
+    assert len(requests_made) == 1 and requests_made[0][2:] == ("A1", "uid-a", row)
+    assert not server.post("/api/refunds", {"account": "A1"}).json()["refunds"][0]["confirmation"]
+
+
+def test_refund_unknown_is_not_repeated(server, monkeypatch):
+    from goofish_bridge import refunds
+
+    row = refunds.Refund("7000001", "8000002", "345", "测试商品", "3.20", "协商一致", "昨天", "待处理", "", True)
+    monkeypatch.setattr(refunds, "query", lambda *args: ([row], False))
+    monkeypatch.setattr(refunds, "agree", lambda *args: "UNKNOWN")
+    def preview():
+        return server.post("/api/refunds", {"account": "A1"}).json()["refunds"][0]["confirmation"]
+    first, second = preview(), preview()
+    data = dict(account="A1", order_id=row.order_id, refund_id=row.refund_id, amount="3.20", confirmed=True)
+    assert server.post("/api/refunds/agree", dict(data, confirmation=first)).status_code == 400
+    assert server.post("/api/refunds/agree", dict(data, confirmation=second)).json()["state"] == "UNKNOWN"
+    assert not preview()
+
+
 def test_orders_and_manual_shipment(server, tmp_path):
     order = "1234567890123456789"
     with sqlite3.connect(tmp_path / "bridge.sqlite") as db:

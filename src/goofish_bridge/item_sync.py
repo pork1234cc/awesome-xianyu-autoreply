@@ -128,12 +128,12 @@ def sync_account_items(root: Path, config_raw: dict, account_key: str, known: di
     """按账号绑定的比特窗口 ID 读取在售商品与所需的商品描述；不访问比特全部窗口列表。
 
     账号每次从数据目录现读：桌面启动后消息桥才同步出的账号也能同步商品。known 见 needs_description。"""
-    profile_id, uid = _account_profile(root, account_key)
+    profile_id, uid = account_profile(root, account_key)
     api = client_factory(bitbrowser_api_url(config_raw), timeout=BITBROWSER_ACCOUNT_TIMEOUT, timeout_retries=1)
     return fetch_listed_items(api, profile_id, uid, known)
 
 
-def _account_profile(root, account_key):
+def account_profile(root, account_key):
     account = next((a for a in load_accounts(root) if a.get("key") == account_key), None)
     if account is None:
         raise ValueError("账号不存在或已删除，请刷新页面后重试")
@@ -143,7 +143,7 @@ def _account_profile(root, account_key):
     return profile_id, account.get("expected_uid", "")
 
 
-def _context_uid(context):
+def context_uid(context):
     records = BitBrowserClient._first_party_cookies(BitBrowserClient._parse_cookies(context.cookies([SITE])))
     return {r["value"] for r in records if r["name"] == "unb"}
 
@@ -159,7 +159,7 @@ def open_item(root, config_raw, account_key, uid, item_id, target="bitbrowser"):
         return
     if target != "bitbrowser":
         raise ValueError("请选择比特浏览器或系统浏览器")
-    profile_id, expected_uid = _account_profile(root, account_key)
+    profile_id, expected_uid = account_profile(root, account_key)
     if not uid or uid != expected_uid:
         raise ValueError("店铺绑定已变化，请刷新后重试")
     from playwright.sync_api import Error, sync_playwright
@@ -175,7 +175,7 @@ def open_item(root, config_raw, account_key, uid, item_id, target="bitbrowser"):
             raise ValueError("未能连接比特窗口，请检查窗口是否已打开")
         with sync_playwright() as playwright:
             browser = playwright.chromium.connect_over_cdp(endpoint, timeout=15000)
-            if len(browser.contexts) != 1 or _context_uid(browser.contexts[0]) != {uid}:
+            if len(browser.contexts) != 1 or context_uid(browser.contexts[0]) != {uid}:
                 raise ValueError("比特窗口未登录当前店铺，请检查闲鱼登录账号")
             page = browser.contexts[0].new_page()
             page.bring_to_front()
@@ -249,7 +249,7 @@ def _scrape(endpoint: str, expected_uid: str, *, close_browser: bool, known: dic
                 if len(browser.contexts) != 1:
                     raise BitBrowserError("绑定窗口浏览器上下文不唯一")
                 context = browser.contexts[0]
-                uids = _context_uid(context)
+                uids = context_uid(context)
                 if expected_uid and uids and uids != {expected_uid}:
                     raise BitBrowserError("窗口登录的闲鱼账号与绑定账号不一致，已停止同步")
                 page = context.new_page()
