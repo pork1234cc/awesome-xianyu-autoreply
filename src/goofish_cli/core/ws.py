@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -49,7 +48,7 @@ def _handshake_headers(session: Session) -> dict[str, str]:
 async def send_register(ws: ClientConnection, session: Session, token: str) -> str:
     """发送 `/reg`，返回 mid 供调用方校验回包；回包由外层接收循环消化。
 
-    注册成功回包到达后，调用方再用 `send_ack_diff()` 发送同步确认。
+    注册成功回包到达后，调用方再查询并确认服务端同步位置。
     """
     reg_mid = generate_mid()
     reg = {
@@ -70,30 +69,30 @@ async def send_register(ws: ClientConnection, session: Session, token: str) -> s
     return reg_mid
 
 
-async def send_ack_diff(ws: ClientConnection, mid: str) -> None:
-    """发送 `/r/SyncStatus/ackDiff`（同步确认），必须在注册成功回包之后。
+def sync_state_frame(mid: str) -> dict[str, Any]:
+    """向当前 IM 连接查询同步位置，禁止用本机时钟推算。"""
+    return {"lwp": "/r/SyncStatus/getState", "headers": {"mid": mid}, "body": [{"topic": "sync"}]}
 
-    与 `/reg` 同一毫秒发出时服务端返回 400，连接只收到输入状态等轻量事件、收不到消息推送
-    （mid 改为 Python 生成、不再有 node 启动间隔后实测，2026-11-24）。
-    """
-    current_ms = int(time.time() * 1000)
-    ack_diff = {
-        "lwp": "/r/SyncStatus/ackDiff",
-        "headers": {"mid": mid},
-        "body": [
-            {
-                "pipeline": "sync",
-                "tooLong2Tag": "PNM,1",
-                "channel": "sync",
-                "topic": "sync",
-                "highPts": 0,
-                "pts": current_ms * 1000,
-                "seq": 0,
-                "timestamp": current_ms,
-            }
-        ],
-    }
-    await ws.send(json.dumps(ack_diff))
+
+def ack_diff_frame(mid: str, state: Any) -> dict[str, Any]:
+    """保留 getState 返回的位置、序号和扩展字段，不能自行重置。"""
+    if not isinstance(state, dict) or state.get("topic", "sync") != "sync":
+        raise ConnectionError("IM 同步位置结构异常")
+    pts = state.get("pts")
+    if not ((type(pts) is int and pts >= 0)
+            or (isinstance(pts, str) and pts.isascii() and pts.isdecimal())):
+        raise ConnectionError("IM 同步位置缺失或无效")
+    return {"lwp": "/r/SyncStatus/ackDiff", "headers": {"mid": mid}, "body": [state]}
+
+
+def sync_instruction(frame: dict[str, Any]) -> int | None:
+    """官方网页对同步推送里的类型 1、2 重新查询位置，空数据包本身不是指令。"""
+    if frame.get("lwp") not in ("/s/sync", "/s/sync_failover"):
+        return None
+    body = frame.get("body")
+    extra = body.get("syncExtraType") if isinstance(body, dict) else None
+    kind = extra.get("type") if isinstance(extra, dict) else None
+    return kind if type(kind) is int and kind in (1, 2) else None
 
 
 async def heartbeat_loop(ws: ClientConnection, interval: float = 15.0) -> None:

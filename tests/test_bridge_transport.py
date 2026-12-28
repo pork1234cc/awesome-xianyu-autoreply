@@ -77,7 +77,6 @@ async def test_real_account_connector_survives_reconnect(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter.guard, "check", lambda: None)
     monkeypatch.setattr(adapter, "get_access_token", lambda _: "test-token")
     monkeypatch.setattr(adapter, "send_register", register)
-    monkeypatch.setattr(adapter, "send_ack_diff", ready)
     monkeypatch.setattr(adapter, "heartbeat_loop", wait)
     monkeypatch.setattr(adapter.ProbeConnection, "wait_registered", ready)
     monkeypatch.setattr(adapter.ProbeConnection, "wait_ready", ready)

@@ -9,6 +9,7 @@ import pytest
 
 from goofish_bridge import goofish_adapter as adapter
 from goofish_bridge.probe_store import ProbeStore
+from goofish_cli.core.errors import AuthRequiredError, RiskControlError
 
 
 class FakeSocket:
@@ -45,30 +46,21 @@ async def test_vulcan_without_registration_ack_is_not_ready(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_all_pushes_persist_before_ack(tmp_path):
+async def test_all_pushes_persist_before_ack(monkeypatch, tmp_path):
     store = ProbeStore(tmp_path)
     received = []
     frame = {"lwp": "/s/vulcan", "body": {"syncPushPackage": {"data": [
         {"data": json.dumps({"1": "cid@goofish", "2": 1, "3": f"msg-{i}"})}
         for i in range(3)
     ]}}}
-    client = adapter.ProbeConnection(None, store, "test", received.append)
-    client.ws = FakeSocket([{"code": 200, "headers": {"mid": "reg"}}, {"code": 200, "headers": {"mid": "ack"}}, frame])
-    client.mids = {"reg": "reg", "ack_diff": "ack"}
-    client.reader = asyncio.create_task(client.receive())
+    server = SyncServer()
+    server.incoming.put_nowait(frame)
     try:
-        await client.wait_ready(0.3)
-        # 就绪只表示注册与会话同步帧已到，推送由处理任务随后入库并 ACK。
-        for _ in range(100):
-            if client.ws.sent:
-                break
-            await asyncio.sleep(0.01)
-        assert len(received) == 3
-        assert store.connection.execute("SELECT count(*) FROM probe_events").fetchone()[0] == 3
-        assert len(client.ws.sent) == 1
+        async with sync_connection(monkeypatch, server, store=store, on_message=received.append):
+            assert len(received) == 3
+            assert store.connection.execute("SELECT count(*) FROM probe_events").fetchone()[0] == 5
+            assert sum(f.get("code") == 200 for f in server.sent) == 2
     finally:
-        client.reader.cancel()
-        await asyncio.gather(client.reader, return_exceptions=True)
         store.close()
 
 
@@ -127,7 +119,7 @@ async def test_slow_push_handling_does_not_block_request_responses():
 
 
 class SyncServer:
-    """模拟服务端：注册回包送达客户端之前收到同步确认（ackDiff）返回 400，之后返回 200。"""
+    """模拟注册、服务端同步位置和同步确认，记录查询与确认的顺序。"""
 
     def __init__(self, ack_code=None):
         self.incoming = asyncio.Queue()
@@ -136,6 +128,9 @@ class SyncServer:
         self.reg_answered = False
         self.ack_code = ack_code
         self.ack_replies = []
+        self.state = {"topic": "sync", "pts": 123456, "highPts": 5, "seq": 7, "timestamp": 234}
+        self.state_code = 200
+        self.confirmed = asyncio.Event()
 
     def __aiter__(self):
         return self
@@ -154,13 +149,18 @@ class SyncServer:
             self.reg_mid = mid
             self.incoming.put_nowait({"code": 200, "headers": {"mid": mid}})
             self.incoming.put_nowait({"lwp": "/s/vulcan", "headers": {"mid": "vulcan-1"}})
+        elif frame.get("lwp") == "/r/SyncStatus/getState":
+            assert self.reg_answered
+            assert frame["body"] == [{"topic": "sync"}]
+            self.incoming.put_nowait({"code": self.state_code, "headers": {"mid": mid}, "body": self.state})
         elif frame.get("lwp") == "/r/SyncStatus/ackDiff":
             code = self.ack_code or (200 if self.reg_answered else 400)
             self.ack_replies.append(code)
             self.incoming.put_nowait({"code": code, "headers": {"mid": mid}})
+            self.confirmed.set()
 
 
-def sync_connection(monkeypatch, server):
+def sync_connection(monkeypatch, server, store=None, **callbacks):
     @asynccontextmanager
     async def connect(*args, **kwargs):
         yield server
@@ -174,7 +174,7 @@ def sync_connection(monkeypatch, server):
     monkeypatch.setattr(adapter, "heartbeat_loop", idle)
     session = SimpleNamespace(websocket_connect=connect, device_id="device",
                               client=SimpleNamespace(im_user_agent="ua"))
-    return adapter.connection(session, None, "runtime")
+    return adapter.connection(session, store, "runtime", **callbacks)
 
 
 @pytest.mark.asyncio
@@ -184,6 +184,129 @@ async def test_sync_ack_is_sent_after_registration_succeeds(monkeypatch):
     async with sync_connection(monkeypatch, server) as client:
         assert client.reg_ok
     assert server.ack_replies == [200], "同步确认必须在注册成功回包之后发出"
+    requests = [f for f in server.sent if f.get("lwp")]
+    assert [f["lwp"] for f in requests] == ["/reg", "/r/SyncStatus/getState", "/r/SyncStatus/ackDiff"]
+    assert requests[-1]["body"] == [server.state], "不能用本机时间替代服务端位置"
+
+
+@pytest.mark.parametrize(("path", "kind"), [("/s/sync", 1), ("/s/sync_failover", 2)])
+async def test_online_sync_instruction_renews_position_without_reconnecting(monkeypatch, path, kind):
+    server = SyncServer()
+    async with sync_connection(monkeypatch, server) as client:
+        server.confirmed.clear()
+        server.state = {"topic": "sync", "pts": "0", "highPts": 0, "seq": 0, "extra": {"a": 1}}
+        server.incoming.put_nowait({"lwp": path, "headers": {"mid": "refresh"},
+                                   "body": {"syncExtraType": {"type": kind}}})
+        await asyncio.wait_for(server.confirmed.wait(), 0.5)
+        await client.wait_ready(0.5)
+        assert [f["body"] for f in server.sent if f.get("lwp") == "/r/SyncStatus/ackDiff"][-1] == [server.state]
+        assert len(server.ack_replies) == 2
+        assert sum(f.get("lwp") == "/reg" for f in server.sent) == 1
+        assert any(f.get("code") == 200 and f["headers"]["mid"] == "refresh" for f in server.sent)
+
+
+@pytest.mark.parametrize("state", [None, {}, [], {"pts": True}, {"pts": -1}, {"pts": "坏值"},
+                                    {"topic": "other", "pts": 2}])
+async def test_invalid_sync_state_never_confirms_a_guessed_position(monkeypatch, state):
+    server = SyncServer()
+    server.state = state
+    with pytest.raises(ConnectionError, match="同步位置"):
+        async with sync_connection(monkeypatch, server):
+            pytest.fail("无效位置不能上线")
+    assert not server.ack_replies
+
+
+async def test_online_sync_query_failure_ends_reader(monkeypatch):
+    server = SyncServer()
+    async with sync_connection(monkeypatch, server) as client:
+        server.state_code = 500
+        server.incoming.put_nowait({"lwp": "/s/sync", "headers": {"mid": "refresh"},
+                                   "body": {"syncExtraType": {"type": 2}}})
+        with pytest.raises(ConnectionError, match="500"):
+            await client.observe(0.5)
+        assert not client.ready.is_set()
+        assert server.ack_replies == [200]
+
+
+@pytest.mark.parametrize(("code", "error"), [(401, AuthRequiredError), (403, RiskControlError)])
+@pytest.mark.parametrize("stage", ["state_code", "ack_code"])
+async def test_sync_rejections_keep_auth_and_risk_handling(monkeypatch, code, error, stage):
+    server = SyncServer()
+    setattr(server, stage, code)
+    with pytest.raises(error):
+        async with sync_connection(monkeypatch, server):
+            pytest.fail("认证或风控拒绝后不能上线")
+
+
+async def test_sync_instructions_coalesce_while_messages_continue(monkeypatch):
+    server = SyncServer()
+    waiting, received = asyncio.Event(), asyncio.Event()
+    send = server.send
+    held = []
+
+    async def hold_query(raw):
+        frame = json.loads(raw)
+        if frame.get("lwp") == "/r/SyncStatus/getState" and server.ack_replies:
+            held.append(raw)
+            waiting.set()
+        else:
+            await send(raw)
+
+    server.send = hold_query
+    async with sync_connection(monkeypatch, server, on_decoded=lambda _: received.set()) as client:
+        instruction = {"lwp": "/s/sync", "headers": {"mid": "notify"}, "body": {"syncExtraType": {"type": 1}}}
+        server.incoming.put_nowait(instruction)
+        await asyncio.wait_for(waiting.wait(), 1)
+        assert not client.ready.is_set()
+        server.incoming.put_nowait(instruction)
+        server.incoming.put_nowait({"lwp": "/s/sync", "headers": {"mid": "message"},
+                                    "body": {"syncPushPackage": {"data": [{"data": "{}"}]}}})
+        await asyncio.wait_for(received.wait(), 1)
+        assert len(held) == 1
+        await send(held[0])
+        await client.wait_ready(1)
+        assert len(held) == 1
+        assert server.ack_replies == [200, 200]
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_new_instruction_during_confirmation_has_bounded_retry(monkeypatch, repeat):
+    server = SyncServer()
+    send = server.send
+
+    async def interrupt_ack(raw):
+        frame = json.loads(raw)
+        if frame.get("lwp") == "/r/SyncStatus/ackDiff":
+            if len(server.ack_replies) >= 2:
+                pytest.fail("重复指令不应导致无限循环查询")
+            if repeat or not server.ack_replies:
+                server.state["pts"] += 1
+                server.incoming.put_nowait({"lwp": "/s/sync", "headers": {"mid": "refresh"},
+                                           "body": {"syncExtraType": {"type": 2}}})
+        await send(raw)
+
+    server.send = interrupt_ack
+    if repeat:
+        with pytest.raises(ConnectionError, match="连续"):
+            async with sync_connection(monkeypatch, server):
+                pytest.fail("同步确认期间持续收到重同步指令不能上线")
+    else:
+        async with sync_connection(monkeypatch, server) as client:
+            assert client.ready.is_set()
+    assert [f["body"][0]["pts"] for f in server.sent if f.get("lwp") == "/r/SyncStatus/ackDiff"] == [
+        123456, 123457]
+
+
+async def test_six_connections_keep_their_own_positions(monkeypatch):
+    async def listen(number):
+        server = SyncServer()
+        server.state["pts"] = number
+        async with sync_connection(monkeypatch, server) as client:
+            assert client.ready.is_set()
+            positions = [f["body"][0]["pts"] for f in server.sent if f.get("lwp") == "/r/SyncStatus/ackDiff"]
+            assert positions == [number]
+
+    await asyncio.gather(*(listen(number) for number in range(6)))
 
 
 @pytest.mark.asyncio
@@ -354,8 +477,6 @@ async def test_verified_empty_history_response_is_complete(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_expired_registration_requires_manual_authentication(tmp_path):
-    from goofish_cli.core.errors import AuthRequiredError
-
     store = ProbeStore(tmp_path)
     client = adapter.ProbeConnection(None, store, "test")
     client.ws = FakeSocket([{"code": 401, "headers": {"mid": "reg"}}])

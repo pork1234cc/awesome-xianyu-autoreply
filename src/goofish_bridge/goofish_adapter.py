@@ -20,13 +20,15 @@ from goofish_cli.core.token import get_access_token
 from goofish_cli.core.ws import (
     WS_URL,
     _handshake_headers,
+    ack_diff_frame,
     build_ack,
     extract_incoming_text,
     extract_meta_event,
     extract_push_messages,
     heartbeat_loop,
-    send_ack_diff,
     send_register,
+    sync_instruction,
+    sync_state_frame,
 )
 
 log = logging.getLogger("goofish_bridge")
@@ -135,6 +137,7 @@ class ProbeConnection:
         self.pending: dict[str, asyncio.Future] = {}
         self.ready = asyncio.Event()
         self.registered = asyncio.Event()
+        self._sync_requested = asyncio.Event()
         self.reg_ok = False
         self.sync_ok = False
         self.vulcan_seen = False
@@ -149,17 +152,64 @@ class ProbeConnection:
         frames = asyncio.Queue()
         reading = asyncio.create_task(self._read_frames(frames))
         handling = asyncio.create_task(self._handle_frames(frames))
+        syncing = asyncio.create_task(self._sync_loop())
+        tasks = (reading, handling, syncing)
         try:
-            done, _ = await asyncio.wait({reading, handling}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if syncing in done:
+                syncing.result()
             if reading in done:
                 reading.result()
                 # 连接正常关闭：已收到的推送处理完再结束。
                 frames.put_nowait(None)
             await handling
         finally:
-            for task in (reading, handling):
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(reading, handling, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _sync_request(self, frame, action):
+        try:
+            response = await self.request(frame)
+        except TimeoutError as exc:
+            log.warning("IM %s超时，重新连接", action)
+            raise TimeoutError(f"IM {action}超时") from exc
+        code = response.get("code")
+        if code == 200:
+            return response.get("body")
+        safe_code = code if type(code) is int else "未知"
+        log.warning("IM %s被拒，代码 %s", action, safe_code)
+        if code == 401:
+            raise AuthRequiredError("IM_401")
+        if code == 403:
+            raise RiskControlError(f"IM {action}被平台拒绝，需要人工核对")
+        raise ConnectionError(f"IM {action}被拒（代码 {safe_code}），重新连接")
+
+    async def _sync_loop(self):
+        """单连接串行查询和确认位置。不能在读帧任务中等自己的回包，也不等业务入库。"""
+        await self.registered.wait()
+        while True:
+            # 确认阶段再收到指令时允许重新查询一次，持续循环则走外层重连退避。
+            for _ in range(2):
+                state = await self._sync_request(sync_state_frame(generate_mid()), "查询同步位置")
+                try:
+                    confirmation = ack_diff_frame(generate_mid(), state)
+                except ConnectionError:
+                    log.warning("IM 服务端同步位置无效，重新连接")
+                    raise
+                # 查询期间的重复指令合并。
+                self._sync_requested.clear()
+                await self._sync_request(confirmation, "同步确认")
+                if not self._sync_requested.is_set():
+                    break
+            else:
+                log.warning("IM 连续要求重新同步，停止本轮查询")
+                raise ConnectionError("IM 连续要求重新同步，重新连接")
+            self.sync_ok = True
+            if self.vulcan_seen:
+                self.ready.set()
+            log.info("IM 服务端同步位置已确认")
+            await self._sync_requested.wait()
 
     async def _read_frames(self, frames):
         """只做轻量工作：更新活动时间、核对注册、交付请求回包，其余交给处理任务。"""
@@ -184,7 +234,7 @@ class ProbeConnection:
                                 frame.get("lwp", ""), failed, "、".join(errors) or "原因未知")
                 self.frames += 1
                 mid = (frame.get("headers") or {}).get("mid")
-                if mid == self.mids["reg"]:
+                if not self.reg_ok and mid == self.mids["reg"]:
                     if frame.get("code") == 401:
                         raise AuthRequiredError("IM 认证失效，需要人工重新登录")
                     if frame.get("code") == 403:
@@ -193,11 +243,12 @@ class ProbeConnection:
                         raise RuntimeError("IM 注册被拒绝，请人工检查账号状态")
                     self.reg_ok = True
                     self.registered.set()
-                if mid is not None and mid == self.mids.get("ack_diff"):
-                    # 同步确认被拒时连接只收到输入状态等轻量事件、收不到消息推送，按连接故障重连。
-                    if frame.get("code") != 200:
-                        raise ConnectionError(f"同步确认被拒（代码 {frame.get('code')}），重新连接")
-                    self.sync_ok = True
+                instruction = sync_instruction(frame)
+                if instruction is not None:
+                    log.info("收到 IM 重新同步指令，类型 %s", instruction)
+                    self.sync_ok = False
+                    self.ready.clear()
+                    self._sync_requested.set()
                 if frame.get("lwp") == "/s/vulcan":
                     self.vulcan_seen = True
                 if self.reg_ok and self.sync_ok and self.vulcan_seen:
@@ -295,10 +346,7 @@ async def connection(session, store: ProbeStore, channel: str, on_message=None, 
         client.reader = asyncio.create_task(client.receive())
         heartbeat = asyncio.create_task(heartbeat_loop(ws))
         try:
-            # 同步确认必须在注册成功回包之后发出，同时发出会被拒绝（400）。
             await client.wait_registered()
-            client.mids["ack_diff"] = generate_mid()
-            await send_ack_diff(ws, client.mids["ack_diff"])
             await client.wait_ready()
             yield client
         finally:

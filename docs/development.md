@@ -100,7 +100,7 @@ uv sync --locked --extra dev --group build
 
 | 命令 | 用途 |
 | --- | --- |
-| `probe-watch --account A1 --seconds 120` | 单账号监听，收到 `/reg` 成功和 `/s/vulcan` 后报告就绪 |
+| `probe-watch --account A1 --seconds 120` | 单账号监听，注册成功、完成服务端同步位置确认并收到 `/s/vulcan` 后报告就绪 |
 | `probe-route --account A1 --marker 随机标记` | 匹配测试客户发来的标记，输出会话与客户 ID |
 | `probe-history --account A1 --cid 会话ID` | 有界历史查询（最多 5 页、每页 20 条、60 秒） |
 | `probe-roundtrip --account A1 --cid … --customer-uid … --text … --confirm-test-target` | 向本人测试客户的已有会话收发一次 |
@@ -139,7 +139,8 @@ CI（`.github/workflows/ci.yml`）分三组：Windows 上跑 Ruff 与生命周�
 ## 协议与平台要点
 
 - IM 请求的 `mid` 与客户端 UUID 有固定格式，换成普通 UUID 后历史查询不再返回匹配回包；现由 Python 按原 JS 格式生成。
-- 连接建立时先发注册 `/reg`，收到成功回包后才发同步确认 `ackDiff`；同一毫秒发出时同步确认被拒（400），连接只收到“正在输入”而收不到推送。
+- 连接建立时按 `/reg` → `getState` → `ackDiff` 的顺序逐步等待成功回包。同步确认使用服务端返回的完整位置，不根据本机时间生成。同步位置与推送帧的 200 回执分别处理。
+- 排查在线漏收时，按账号核对日志中的“收到 IM 重新同步指令”和“IM 服务端同步位置已确认”，再用消息标识核对实际入库。数据项为零不能单独证明异常。历史查询拒绝和同步位置接口拒绝应分开判断。
 - 收发必须复用同一条 WebSocket；另开发送连接会让原监听断开。读帧与处理推送分开，回包立即交付，推送入库成功后才 ACK。
 - 空会话的历史回包可能省略 `userMessageModels`，只有 `hasMore=0` 且 `degradeFailover=0` 时才认定为空历史。
 - 闲鱼会以买家 UID 推送系统提示（如“[不想宝贝被砍价?设置不砍价回复]”），不能只靠发送者区分买家消息。
