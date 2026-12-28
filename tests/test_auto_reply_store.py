@@ -351,29 +351,66 @@ def test_new_columns_are_added_to_existing_database(tmp_path):
     second.close()
 
 
-def test_customer_note_follows_buyer_in_one_shop_only(store, tmp_path):
+def test_customer_note_only_follows_the_target_chat(store, tmp_path):
     incoming(store, "m1")
     incoming(store, "m2", cid="other")
     incoming(store, "m3", cid="third", buyer="second")
     incoming(store, "m4", key="A2", uid="uid-b")
     store.save_customer_note("A1", "uid-a", "chat", "buyer", "blue", "周五跟进")
-    # 另开连接，确认备注已落盘。同一买家的多个会话共享备注，其他买家和店铺不受影响。
+    # 另开连接确认已落盘，同一买家的另一会话、其他买家和店铺都不受影响。
     reader = Store(tmp_path / "bridge.sqlite")
     try:
         assert {(c["account_key"], c["cid"]): (c["customer_flag"], c["customer_note"])
                 for c in reader.list_chats()} == {
-            ("A1", "chat"): ("blue", "周五跟进"), ("A1", "other"): ("blue", "周五跟进"),
+            ("A1", "chat"): ("blue", "周五跟进"), ("A1", "other"): ("", ""),
             ("A1", "third"): ("", ""), ("A2", "chat"): ("", ""),
         }
     finally:
         reader.close()
-    # 会话过期后买家再来仍显示备注，删除店铺时一并清除。
+    # 清理过期消息后，只有原会话再次出现时恢复标记。
     store.purge_expired(now=1000 + 100 * 86400)
     assert not store.list_chats()
     incoming(store, "m5", cid="returning", received=1001 + 100 * 86400)
-    assert store.list_chats()[0]["customer_note"] == "周五跟进"
+    incoming(store, "m6", received=1002 + 100 * 86400)
+    assert {c["cid"]: c["customer_note"] for c in store.list_chats()} == {
+        "chat": "周五跟进", "returning": "",
+    }
     store.delete_account("A1")
-    assert not store.db.execute("SELECT 1 FROM customer_notes").fetchone()
+    assert not store.db.execute("SELECT 1 FROM chat_notes").fetchone()
+
+
+def test_legacy_notes_split_once_and_never_restore_deleted_notes(store, tmp_path):
+    incoming(store, "m1")
+    incoming(store, "m2", cid="other")
+    incoming(store, "m3", cid="other")
+    incoming(store, "m4", key="A2", uid="uid-b")
+    store.db.executescript("""
+      CREATE TABLE IF NOT EXISTS customer_notes (
+        account_key TEXT NOT NULL REFERENCES accounts(account_key) ON DELETE CASCADE,
+        account_uid TEXT NOT NULL, customer_uid TEXT NOT NULL, flag TEXT NOT NULL, note TEXT NOT NULL,
+        PRIMARY KEY(account_key,account_uid,customer_uid));
+      INSERT INTO customer_notes VALUES('A1','uid-a','buyer','blue','旧备注');
+      INSERT INTO customer_notes VALUES('A1','uid-a','absent','red','已过期');
+    """)
+    upgraded = Store(tmp_path / "bridge.sqlite")
+    try:
+        assert {c["cid"]: c["customer_note"] for c in upgraded.list_chats("A1")} == {
+            "chat": "旧备注", "other": "旧备注",
+        }
+        assert not upgraded.list_chats("A2")[0]["customer_note"]
+        upgraded.save_customer_note("A1", "uid-a", "other", "buyer", "green", "独立跟进")
+        upgraded.save_customer_note("A1", "uid-a", "chat", "buyer", "", "")
+        incoming(upgraded, "m5", cid="new")
+        incoming(upgraded, "m6", cid="back", buyer="absent")
+    finally:
+        upgraded.close()
+    reopened = Store(tmp_path / "bridge.sqlite")
+    try:
+        assert {c["cid"]: (c["customer_flag"], c["customer_note"]) for c in reopened.list_chats("A1")} == {
+            "chat": ("", ""), "other": ("green", "独立跟进"), "new": ("", ""), "back": ("", ""),
+        }
+    finally:
+        reopened.close()
 
 
 def test_list_chats_shows_latest_message_pause_and_decision(store):

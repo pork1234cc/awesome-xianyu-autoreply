@@ -321,7 +321,7 @@ textarea.field { resize: vertical; }
 .chat-menu-item:hover, .chat-menu-item:focus-visible { background: var(--hover); outline: none; }
 .buyer-av .ub:empty { min-width: 10px; width: 10px; height: 10px; padding: 0; top: -1px; right: -1px; }
 
-/* 买家备注：小旗留在头像右下角，折叠后仍可见，避开右上角未读点。 */
+/* 会话备注：小旗留在头像右下角，折叠后仍可见，避开右上角未读点。 */
 [data-flag="red"] { color: #eb4343; }
 [data-flag="orange"] { color: #f38021; }
 [data-flag="yellow"] { color: #e8b309; }
@@ -331,8 +331,9 @@ textarea.field { resize: vertical; }
 [data-flag] svg { width: 20px; height: 20px; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .buyer-av [data-flag] { position: absolute; bottom: -4px; right: -4px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--panel); }
 .buyer-av [data-flag] svg { width: 16px; height: 16px; }
-#note-dialog { position: fixed; inset: auto; z-index: 39; margin: 0; width: min(268px, 96vw); padding: 12px; border-radius: 12px; }
+#note-dialog { position: fixed; inset: auto; z-index: 39; margin: 0; width: min(356px, 96vw); padding: 12px; border-radius: 12px; }
 #note-form { gap: 8px; }
+#note-form .btn { min-width: 76px; padding-inline: 8px; }
 #note-flags { display: flex; justify-content: space-between; }
 #note-flags button { width: 34px; height: 32px; display: grid; place-items: center; background: none; border: none; border-radius: 8px; cursor: pointer; }
 #note-flags button:hover { background: var(--hover); }

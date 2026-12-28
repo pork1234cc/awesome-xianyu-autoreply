@@ -550,7 +550,7 @@
                   <ul>
                     <li>点左侧店铺看这个账号的会话，点<b>店铺账号</b>看全部账号。有新消息还没看的会话排在前面。</li>
                     <li>会话列表上方可以按买家昵称搜索，按订单状态筛选。</li>
-                    <li>右键点击会话列表里的买家，选小旗或输入备注，按回车或点<b>保存</b>。再点已选的小旗可取消，文字留空可移除备注。标记仅在本机当前店铺可见。</li>
+                    <li>右键点击一条会话，选小旗或输入备注，按回车或点<b>保存</b>。再点已选的小旗可取消，文字留空可移除备注。点<b>删除</b>后再点<b>确认删除</b>，可同时移除这条会话的小旗和备注。标记只保存在本机，同一买家的其他会话不受影响。</li>
                     <li>卖家在退款中的订单上点<b>查看退款</b>，或选中左侧店铺后点<b>店铺退款</b>查看近期申请。核对店铺、订单、金额和原因后点<b>同意退款</b>，再次确认后由闲鱼处理。如需支付宝核验，在比特窗口中完成，再点<b>刷新</b>核对。结果不明时请勿重复提交。</li>
                     <li>输入框里 Enter 发送，Shift+Enter 换行。发图片：点图片按钮、Ctrl+V 粘贴截图，或把图片拖进聊天区，支持 PNG、JPG。</li>
                     <li>鼠标停在买家或我方发送的图片上可放大预览，移开收起。点击图片可固定大图，滚动查看长图，再点一下或按 Esc 关闭。</li>
@@ -684,13 +684,14 @@
       <path d="M5 4c6-5 9 4 15 0v11c-6 4-9-5-15 0Z" fill="currentColor"/>
     </svg>
   </template>
-  <dialog id="note-dialog" aria-label="买家备注">
+  <dialog id="note-dialog" aria-label="会话备注">
     <form id="note-form" autocomplete="off">
       <button id="note-copy" type="button" class="chat-menu-item">复制昵称</button>
       <div id="note-flags" role="group" aria-label="选择小旗颜色"></div>
       <div class="inline">
-        <input id="note-text" class="field" type="text" maxlength="200" aria-label="买家备注" placeholder="输入备注" autofocus>
+        <input id="note-text" class="field" type="text" maxlength="200" aria-label="会话备注" placeholder="输入备注" autofocus>
         <button type="submit" id="note-save" class="btn primary">保存</button>
+        <button type="button" id="note-delete" class="btn danger" title="删除这条会话的备注和小旗">删除</button>
       </div>
     </form>
   </dialog>
@@ -729,7 +730,7 @@
       <p id="account-summary"></p>
       <ul class="muted">
         <li>比特浏览器里的窗口不受影响，重新勾选会作为新账号接入。</li>
-        <li>该账号的会话、买家备注、回复记录、专属规则和商品资料一并删除，不能恢复。</li>
+        <li>该账号的会话、会话备注、回复记录、专属规则和商品资料一并删除，不能恢复。</li>
       </ul>
       <p id="account-error" class="error"></p>
       <div class="actions">

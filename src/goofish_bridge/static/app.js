@@ -519,7 +519,7 @@ function shopAvatar(key, name, url) {
   return avatar;
 }
 
-// 弹窗独立于会话列表。轮询重绘或新消息改变排序时，始终编辑右键点中的买家。
+// 弹窗独立于会话列表。轮询重绘或新消息改变排序时，始终编辑右键点中的会话。
 const flagNames = { red: "红色", orange: "橙色", yellow: "黄色", green: "绿色", blue: "蓝色", purple: "紫色" };
 const flagIcon = () => $("flag-icon").content.cloneNode(true);
 const noteDialog = $("note-dialog");
@@ -545,7 +545,7 @@ function openNote(event, chat) {
   event.preventDefault();
   if ($("note-save").disabled) return;
   closeChatMenu();
-  // 保留直接标记买家的入口。点头像或空白处时默认复制昵称。
+  // 点头像或空白处时默认复制昵称。
   const field = event.target.closest(".ci-name, .ci-note, .ci-prev, .ci-time, .chip")
     || event.currentTarget.querySelector(".ci-name");
   const name = field.matches(".ci-name") ? "昵称" : field.matches(".ci-note") ? "备注"
@@ -560,9 +560,10 @@ function openNote(event, chat) {
   };
   noteTarget = chat;
   selectFlag(chat.customer_flag);
+  $("note-delete").disabled = !chat.customer_flag && !chat.customer_note;
   $("note-text").value = chat.customer_note;
   $("note-text").placeholder = `给${chat.customer_name}写备注`;
-  noteDialog.setAttribute("aria-label", `${chat.account_name} · ${chat.customer_name}的备注`);
+  noteDialog.setAttribute("aria-label", `${chat.account_name} · ${chat.customer_name}的会话备注`);
   noteDialog.show();
   positionMenu(event, noteDialog);
   $("note-text").focus();
@@ -575,34 +576,39 @@ function closeNote() {
   noteTarget = null;
 }
 
-$("note-form").addEventListener("submit", async (event) => {
+$("note-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  saveNote(selectedFlag(), $("note-text").value.trim());
+});
+const resetNoteDelete = bindDeleteButton($("note-delete"), () => saveNote("", ""));
+$("note-delete").addEventListener("blur", resetNoteDelete);
+
+async function saveNote(flag, note) {
   if (!noteTarget || $("note-save").disabled) return;
   const chat = noteTarget;
-  const flag = selectedFlag();
-  const note = $("note-text").value.trim();
-  for (const field of event.target.elements) field.disabled = true;
+  const removing = !flag && !note;
+  const fields = Array.from($("note-form").elements).filter((field) => !field.disabled);
+  for (const field of fields) field.disabled = true;
   try {
     await api("/api/chats/note", { account: chat.account_key, account_uid: chat.account_uid,
       cid: chat.cid, customer: chat.customer_uid, flag, note });
   } catch {
-    setMessage("备注保存失败，请重试。若会话已变更，请重新打开备注。", true);
+    setMessage(`备注${removing ? "删除" : "保存"}失败，请重试。若会话已变更，请重新打开备注。`, true);
     return;
   } finally {
-    for (const field of event.target.elements) field.disabled = false;
+    for (const field of fields) field.disabled = false;
     $("note-text").focus();
   }
   closeNote();
   noteRevision++;
-  for (const row of state.chats) {
-    if (row.account_key === chat.account_key && row.account_uid === chat.account_uid && row.customer_uid === chat.customer_uid) {
-      row.customer_flag = flag;
-      row.customer_note = note;
-    }
+  const row = state.chats.find((c) => c.account_uid === chat.account_uid && chatKey(c) === chatKey(chat));
+  if (row) {
+    row.customer_flag = flag;
+    row.customer_note = note;
   }
   renderChats();
-  setMessage(flag || note ? "备注已保存" : "备注已移除");
-});
+  setMessage(removing ? "备注已移除" : "备注已保存");
+}
 
 function renderChats() {
   const current = state.current ? chatKey(state.current) : "";
@@ -1650,19 +1656,30 @@ function scopeText(rule) {
 }
 
 function deleteButton(onConfirm, text = "删除") {
+  const button = h("button", { type: "button", class: "btn sm danger" }, text);
+  bindDeleteButton(button, onConfirm);
+  return button;
+}
+
+function bindDeleteButton(button, onConfirm) {
   // 两次点击确认，避免弹出阻塞式对话框。
-  const button = h("button", { class: "btn sm danger" }, text);
+  const text = button.textContent;
   let armed = null;
+  function reset() {
+    clearTimeout(armed);
+    armed = null;
+    button.textContent = text;
+  }
   button.addEventListener("click", async () => {
     if (!armed) {
       button.textContent = `确认${text}`;
-      armed = setTimeout(() => { armed = null; button.textContent = text; }, 3000);
+      armed = setTimeout(reset, 3000);
       return;
     }
-    clearTimeout(armed);
+    reset();
     await onConfirm();
   });
-  return button;
+  return reset;
 }
 
 // 关键词回复与默认回复合并为一张表，按类型标签筛选，在页面内分页；每页条数记在本机浏览器。

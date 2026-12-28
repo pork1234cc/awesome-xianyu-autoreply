@@ -199,10 +199,11 @@ class Store:
           item_title TEXT NOT NULL DEFAULT '', read_at REAL NOT NULL DEFAULT 0,
           PRIMARY KEY(account_key,account_uid,cid)
         );
-        CREATE TABLE IF NOT EXISTS customer_notes (
+        CREATE TABLE IF NOT EXISTS chat_notes (
           account_key TEXT NOT NULL REFERENCES accounts(account_key) ON DELETE CASCADE,
-          account_uid TEXT NOT NULL, customer_uid TEXT NOT NULL, flag TEXT NOT NULL, note TEXT NOT NULL,
-          PRIMARY KEY(account_key,account_uid,customer_uid)
+          account_uid TEXT NOT NULL, cid TEXT NOT NULL, customer_uid TEXT NOT NULL,
+          flag TEXT NOT NULL, note TEXT NOT NULL,
+          PRIMARY KEY(account_key,account_uid,cid,customer_uid)
         );
         CREATE TABLE IF NOT EXISTS app_replies (
           account_key TEXT NOT NULL, account_uid TEXT NOT NULL, cid TEXT NOT NULL, source_message_id TEXT NOT NULL,
@@ -371,6 +372,16 @@ class Store:
             # 未读标记从首次启用时算起，之前的旧会话一律视为已读，避免升级后全部置顶。
             self.db.execute("INSERT OR IGNORE INTO runtime_flags(name,value,updated_at) VALUES('unread_since',?,?)",
                             (str(time.time()), time.time()))
+            # 旧备注没有 cid，按升级时已有的可信会话各保留一份。标记与复制同事务，避免重启后恢复已删备注。
+            if self.db.execute("""INSERT OR IGNORE INTO runtime_flags(name,value,updated_at)
+              SELECT 'chat_notes_migrated','1',? FROM sqlite_master
+              WHERE type='table' AND name='customer_notes'""", (time.time(),)).rowcount:
+                self.db.execute("""INSERT OR IGNORE INTO chat_notes(account_key,account_uid,cid,customer_uid,flag,note)
+                  SELECT DISTINCT i.account_key,i.account_uid,i.cid,i.customer_uid,c.flag,c.note
+                  FROM inbox_messages i JOIN customer_notes c
+                    ON c.account_key=i.account_key AND c.account_uid=i.account_uid AND c.customer_uid=i.customer_uid
+                  JOIN accounts a ON a.account_key=i.account_key AND a.expected_uid=i.account_uid
+                  WHERE i.parse_state='OK'""")
             self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             # 2026-12-19 起删除账号连账号行一起删除、编号可复用；旧版留下的删除标记行在此补删数据和账号行。
             for (key,) in self.db.execute("SELECT account_key FROM accounts WHERE deleted_at>0").fetchall():
@@ -1520,8 +1531,9 @@ class Store:
         return [self._shipment_row(r) for r in rows]
 
     def save_customer_note(self, key, uid, cid, customer_uid, flag, note):
-        """按右键点中的会话核对身份，备注归本店的买家所有，不随会话过期。"""
-        if not all(isinstance(value, str) and value.strip() for value in (key, uid, cid, customer_uid)):
+        """只更新右键点中的会话，清理过期消息时保留该会话的标记。"""
+        chat = (key, uid, cid, customer_uid)
+        if not all(isinstance(value, str) and value.strip() for value in chat):
             raise ValueError("会话信息不完整，请刷新后重试")
         if flag not in CUSTOMER_FLAGS:
             raise ValueError("请选择有效的旗标颜色")
@@ -1534,16 +1546,16 @@ class Store:
             target = self.db.execute("""SELECT 1 FROM inbox_messages i
               JOIN accounts a ON a.account_key=i.account_key AND a.expected_uid=i.account_uid
               WHERE i.account_key=? AND i.account_uid=? AND i.cid=? AND i.customer_uid=?
-                AND i.parse_state='OK' LIMIT 1""", (key, uid, cid, customer_uid)).fetchone()
+                AND i.parse_state='OK' LIMIT 1""", chat).fetchone()
             if not target:
                 raise ValueError("会话已变更，请刷新后重试")
             if not flag and not note:
-                self.db.execute("""DELETE FROM customer_notes
-                  WHERE account_key=? AND account_uid=? AND customer_uid=?""", (key, uid, customer_uid))
+                self.db.execute("""DELETE FROM chat_notes
+                  WHERE account_key=? AND account_uid=? AND cid=? AND customer_uid=?""", chat)
                 return
-            self.db.execute("""INSERT INTO customer_notes(account_key,account_uid,customer_uid,flag,note)
-              VALUES(?,?,?,?,?) ON CONFLICT(account_key,account_uid,customer_uid) DO UPDATE SET
-                flag=excluded.flag,note=excluded.note""", (key, uid, customer_uid, flag, note))
+            self.db.execute("""INSERT INTO chat_notes(account_key,account_uid,cid,customer_uid,flag,note)
+              VALUES(?,?,?,?,?,?) ON CONFLICT(account_key,account_uid,cid,customer_uid) DO UPDATE SET
+                flag=excluded.flag,note=excluded.note""", (*chat, flag, note))
 
     def mark_chat_read(self, key, uid, cid, now=None):
         """桌面界面打开会话即视为已读；只前移，不因较早的请求回退。"""
@@ -1763,8 +1775,8 @@ class Store:
                  {_awaiting_reply("m")} AS unread
           FROM latest m
           JOIN accounts a ON a.account_key=m.account_key
-          LEFT JOIN customer_notes c ON c.account_key=m.account_key AND c.account_uid=m.account_uid
-            AND c.customer_uid=m.customer_uid
+          LEFT JOIN chat_notes c ON c.account_key=m.account_key AND c.account_uid=m.account_uid
+            AND c.cid=m.cid AND c.customer_uid=m.customer_uid
           LEFT JOIN own_latest r ON r.inbox_id=m.id AND r.rank=1
           LEFT JOIN chat_state s ON s.account_key=m.account_key AND s.account_uid=m.account_uid AND s.cid=m.cid
           LEFT JOIN item_notes n ON n.item_id=s.item_id

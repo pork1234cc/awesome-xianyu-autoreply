@@ -1,10 +1,12 @@
 """在临时工作台中检查右键操作，用页面内的剪贴板替身保护本机剪贴板。"""
 
+import time
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
+from goofish_bridge.store import Store
 from tests import test_web_api
 
 web_server = test_web_api.server
@@ -68,6 +70,73 @@ def test_copy_chat_list_and_message(page):
     page.locator("#reply-text").fill("草稿")
     copy_text(page, "#reply-text", "草稿")
     assert page.locator("#reply-text").input_value() == "草稿"
+
+
+def test_note_save_and_delete_only_affect_right_clicked_chat(page, tmp_path):
+    seed = Store(tmp_path / "bridge.sqlite")
+    try:
+        now = time.time()
+        seed.ingest(dict(account_key="A1", account_uid="uid-a", source_message_id="m2", customer_uid="buyer",
+                         cid="other", text="第二件商品", source_time=now, received_at=now, parse_state="OK",
+                         message_type="text", customer_name="小王"))
+    finally:
+        seed.close()
+    page.reload()
+    first = page.locator(".ci").filter(has_text="在吗")
+    other = page.locator(".ci").filter(has_text="第二件商品")
+    first.click(button="right")
+    page.locator('#note-flags [data-flag="blue"]').click()
+    page.locator("#note-text").fill("周五联系")
+    page.locator("#note-save").click()
+    expect(first.locator(".ci-note")).to_have_text("周五联系")
+    expect(other.locator(".ci-note, [data-flag]")).to_have_count(0)
+
+    other.click(button="right")
+    delete = page.locator("#note-save + #note-delete")
+    expect(delete).to_be_disabled()
+    expect(page.locator("#note-text")).to_have_value("")
+    page.locator("#note-text").fill("等待发货")
+    page.locator("#note-text").press("Enter")
+    expect(other.locator(".ci-note")).to_have_text("等待发货")
+    first.click(button="right")
+    delete.click()
+    expect(delete).to_have_text("确认删除")
+    # 换到另一条会话时，不能沿用之前的删除确认。
+    page.keyboard.press("Escape")
+    other.click(button="right")
+    expect(delete).to_have_text("删除")
+    page.keyboard.press("Escape")
+    first.click(button="right")
+    delete.click()
+    delete.click()
+    expect(page.locator("#note-dialog")).to_be_hidden()
+    expect(first.locator(".ci-note, [data-flag]")).to_have_count(0)
+    expect(other.locator(".ci-note")).to_have_text("等待发货")
+    page.reload()
+    expect(other.locator(".ci-note")).to_have_text("等待发货")
+    expect(first.locator(".ci-note, [data-flag]")).to_have_count(0)
+    expect(page.locator(".ci.un")).to_have_count(2)
+    expect(page.locator("#transcript")).to_be_hidden()
+
+
+def test_note_delete_failure_preserves_draft_and_allows_retry(page):
+    page.locator(".ci").click(button="right")
+    page.locator('#note-flags [data-flag="green"]').click()
+    page.locator("#note-save").click()
+    page.locator('.ci [data-flag="green"]').click(button="right")
+    page.locator("#note-text").fill("尚未保存")
+    page.route("**/api/chats/note", lambda route: route.fulfill(json={"ok": False}), times=1)
+    delete = page.locator("#note-delete")
+    delete.click()
+    delete.click()
+    expect(page.locator("#toast")).to_contain_text("备注删除失败")
+    expect(page.locator("#note-text")).to_have_value("尚未保存")
+    expect(page.locator('.ci [data-flag="green"]')).to_be_visible()
+    expect(delete).to_have_text("删除")
+    delete.click()
+    delete.click()
+    expect(page.locator("#note-dialog")).to_be_hidden()
+    expect(page.locator(".ci .ci-note, .ci [data-flag]")).to_have_count(0)
 
 
 def test_cut_does_not_lose_text_if_clipboard_fails(page):
