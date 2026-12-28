@@ -502,7 +502,7 @@ textarea.field { resize: vertical; }
 .publish-head h1 { font-size: 14px; padding: 14px 10px; margin: 0 0 -1px; position: relative; flex: none; }
 .publish-head h1::after { content: ""; height: 3px; border-radius: 2px; position: absolute; bottom: 0; left: 10px; right: 10px; background: var(--brand-mark); }
 #publish-shop { min-width: 0; font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#publish-hint { margin-left: auto; white-space: nowrap; }
+#publish-chat { margin-left: auto; }
 .publish-settings { display: flex; gap: 12px 18px; padding: 12px 16px; align-items: center; flex-wrap: wrap; font-size: 13px; }
 .publish-settings label:not(.switch) { display: flex; gap: 8px; align-items: center; color: var(--text-2); }
 .publish-settings .field { width: clamp(78px, 9vw, 116px); min-height: 32px; height: 32px; color: var(--text); }
