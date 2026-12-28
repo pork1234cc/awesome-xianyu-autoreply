@@ -556,7 +556,8 @@
                     <li>输入框里 Enter 发送，Shift+Enter 换行。发图片：点图片按钮、Ctrl+V 粘贴截图，或把图片拖进聊天区，支持 PNG、JPG。</li>
                     <li>点输入框下方的<b>发送商品</b>，按标题或商品 ID 搜索，核对店铺和买家后点<b>发送</b>。列表使用当前店铺最近同步的在售商品，首次使用或上下架后请点<b>同步商品</b>。商品单独发送，保留输入框里的文字和图片。</li>
                     <li>点击聊天记录里的商品卡片，用当前店铺的比特窗口打开详情。右键可选择<b>使用系统浏览器打开</b>或<b>复制商品链接</b>。</li>
-                    <li>聊天记录上点右键可以复制文字、复制图片或另存图片；输入框上点右键可以剪切、复制、粘贴。</li>
+                    <li>在工作台各页和弹窗里右键点文字，选<b>复制</b>。先选中一段文字就能只复制这段。右键点买家昵称、备注或消息预览，可直接复制对应内容。</li>
+                    <li>输入框里没选中文字时，右键可复制整个内容。可编辑的文本框还支持剪切所选文字和粘贴。密钥框只提供粘贴。右键点聊天图片可复制或另存图片。</li>
                     <li>右侧显示订单和商品。不用寄快递的订单点<b>无需物流发货</b>，<b>发货说明</b>会一起发给买家；点<b>编辑商品资料</b>补充这个商品的说明。</li>
                     <li>会话没有商品时，买家发来的商品卡片或闲鱼商品直链可以补齐商品信息。仅凭分享内容不会自动选择发货说明。</li>
                     <li>同一会话有多笔订单时，只有能确定唯一待发货订单才会自动选中。请在<b>选择订单</b>中核对单号与状态。旧记录可能缺少单号对应的状态，请对照闲鱼订单详情选择或手动填写。已发货、交易成功、退款中和已关闭的订单无法再次提交。</li>
@@ -674,7 +675,7 @@
   </div>
   <!-- 操作结果与错误提示：原顶栏常驻文字改为右下角提示条 -->
   <div id="toast" class="toast hidden" role="status"></div>
-  <!-- 聊天记录右键菜单：菜单项由 app.js 按点中的文字或图片生成 -->
+  <!-- 全局右键菜单，打开模态框后由 app.js 移入当前弹窗 -->
   <div id="chat-menu" class="chat-menu hidden" role="menu"></div>
 </div>
 
@@ -686,6 +687,7 @@
   </template>
   <dialog id="note-dialog" aria-label="买家备注">
     <form id="note-form" autocomplete="off">
+      <button id="note-copy" type="button" class="chat-menu-item">复制昵称</button>
       <div id="note-flags" role="group" aria-label="选择小旗颜色"></div>
       <div class="inline">
         <input id="note-text" class="field" type="text" maxlength="200" aria-label="买家备注" placeholder="输入备注" autofocus>

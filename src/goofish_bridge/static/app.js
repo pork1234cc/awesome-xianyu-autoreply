@@ -133,10 +133,18 @@ function decisionText(decision, detail) {
   return decision ? label("decision", decision) + (extra ? ` · ${extra}` : "") : "";
 }
 
-// 操作结果与错误：写入运行状态弹层，并在右下角提示几秒。
+// 模态框打开时，框外的元素无法接收点击，即使提高层级也会被遮罩挡住。
+function overlay(id) {
+  const element = $(id);
+  const host = document.querySelector("dialog:modal") || document.querySelector(".app");
+  if (element.parentElement !== host) host.append(element);
+  return element;
+}
+
+// 操作结果与错误：在右下角提示几秒。
 let toastTimer = null;
 function setMessage(text, isError = false) {
-  const toast = $("toast");
+  const toast = overlay("toast");
   clearTimeout(toastTimer);
   toast.textContent = text;
   toast.className = `toast${isError ? " error" : ""}${text ? "" : " hidden"}`;
@@ -514,6 +522,7 @@ function shopAvatar(key, name, url) {
 const flagNames = { red: "红色", orange: "橙色", yellow: "黄色", green: "绿色", blue: "蓝色", purple: "紫色" };
 const flagIcon = () => $("flag-icon").content.cloneNode(true);
 const noteDialog = $("note-dialog");
+const selectedFlag = () => $("note-flags").querySelector('[aria-pressed="true"]')?.dataset.flag || "";
 let noteTarget = null, noteRevision = 0;
 
 function selectFlag(color) {
@@ -535,6 +544,19 @@ function openNote(event, chat) {
   event.preventDefault();
   if ($("note-save").disabled) return;
   closeChatMenu();
+  // 保留直接标记买家的入口。点头像或空白处时默认复制昵称。
+  const field = event.target.closest(".ci-name, .ci-note, .ci-prev, .ci-time, .chip")
+    || event.currentTarget.querySelector(".ci-name");
+  const name = field.matches(".ci-name") ? "昵称" : field.matches(".ci-note") ? "备注"
+    : field.matches(".ci-prev") ? "消息" : field.matches(".ci-time") ? "时间" : "标签";
+  const [label, copy] = textCopyItem(field, "复制" + name);
+  $("note-copy").textContent = label;
+  $("note-copy").onclick = () => {
+    copy();
+    // 已修改的小旗或备注仍可继续编辑，复制不丢弃草稿。
+    if ($("note-text").value === chat.customer_note && selectedFlag() === chat.customer_flag) closeNote();
+    else $("note-text").focus();
+  };
   noteTarget = chat;
   selectFlag(chat.customer_flag);
   $("note-text").value = chat.customer_note;
@@ -548,6 +570,7 @@ function openNote(event, chat) {
 function closeNote() {
   if (!noteDialog.open || $("note-save").disabled) return;
   noteDialog.close();
+  $("note-copy").onclick = null;
   noteTarget = null;
 }
 
@@ -555,7 +578,7 @@ $("note-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!noteTarget || $("note-save").disabled) return;
   const chat = noteTarget;
-  const flag = $("note-flags").querySelector('[aria-pressed="true"]')?.dataset.flag || "";
+  const flag = selectedFlag();
   const note = $("note-text").value.trim();
   for (const field of event.target.elements) field.disabled = true;
   try {
@@ -749,13 +772,21 @@ function outgoingThumb(ref, at) {
   return img;
 }
 
-// 聊天右键菜单：桌面窗口关闭了 WebView2 默认菜单，在消息气泡和回复输入框上自绘菜单。
-function closeChatMenu() { $("chat-menu").classList.add("hidden"); }
+// 桌面窗口关闭了 WebView2 默认菜单，各页共用同一个右键菜单。
+function closeChatMenu() {
+  const menu = $("chat-menu");
+  if (menu.classList.contains("hidden")) return;
+  menu.classList.add("hidden");
+  menu.replaceChildren();
+}
 
 function openChatMenu(event, items) {
-  const menu = $("chat-menu");
+  event.preventDefault();
+  const menu = overlay("chat-menu");
   menu.replaceChildren(...items.map(([text, run]) => h("button", { type: "button", class: "chat-menu-item", role: "menuitem",
-    onclick: () => { closeChatMenu(); run(); } }, text)));
+    // 不抢走输入焦点，也不触发外层的“点击别处关闭”。
+    onmousedown: (e) => e.preventDefault(),
+    onclick: (e) => { e.stopPropagation(); closeChatMenu(); run(); } }, text)));
   menu.classList.remove("hidden");
   positionMenu(event, menu);
 }
@@ -820,19 +851,36 @@ async function saveChatImage(img) {
   } catch (error) { setMessage(`图片另存失败：${error.message}`, true); }
 }
 
-$("transcript").addEventListener("contextmenu", (event) => {
-  const bub = event.target.closest(".bub");
-  if (!bub || event.defaultPrevented) return;
-  event.preventDefault();
-  const img = event.target.closest("img.chat-image");
-  if (img) {
-    openChatMenu(event, [["复制图片", () => copyChatImage(img)], ["图片另存为…", () => saveChatImage(img)]]);
+// 只取点中字段的正文，避免带上同一格的状态标签、按钮或下拉框的其他选项。
+function fieldText(target) {
+  if (target.matches("select")) return target.selectedOptions[0]?.label || "";
+  if (!target.childElementCount) return target.textContent;
+  const text = [...target.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE)
+    .map((node) => node.textContent).join("").trim();
+  // 教程等说明文字里的加粗、链接仍属于同一句话。
+  return text && target.matches("p, li") ? target.innerText : text;
+}
+
+function textCopyItem(target, label = "复制", text = target.textContent) {
+  // 打开时固定文本，防止点击菜单前轮询重绘。允许跨字段、跨消息选择。
+  const selection = getSelection();
+  const selected = selection && !selection.isCollapsed && selection.containsNode(target, true) ? selection.toString() : "";
+  return [selected ? "复制所选" : label, () => copyText(selected || text)];
+}
+
+document.addEventListener("contextmenu", (event) => {
+  const target = event.target;
+  if (event.defaultPrevented || !(target instanceof HTMLElement) || target.closest("#chat-menu, #note-copy")) return;
+  if (target.matches("input, textarea")) {
+    if (!target.matches('[type="checkbox"], [type="radio"], [type="file"], [type="hidden"]')) inputMenu(event);
     return;
   }
-  // 选中的文字涉及这条消息时复制所选内容（可跨多条），否则复制整条消息。
-  const selection = getSelection();
-  const selected = selection && !selection.isCollapsed && selection.containsNode(bub, true) ? selection.toString() : "";
-  openChatMenu(event, [[selected ? "复制所选" : "复制", () => copyText(selected || bub.textContent)]]);
+  if (target.matches("img.chat-image")) {
+    openChatMenu(event, [["复制图片", () => copyChatImage(target)], ["图片另存为…", () => saveChatImage(target)]]);
+    return;
+  }
+  const text = fieldText(target);
+  if (text.trim()) openChatMenu(event, [textCopyItem(target, "复制", text)]);
 });
 document.addEventListener("pointerdown", (event) => {
   if (event.target.closest("#chat-menu")) return;
@@ -841,10 +889,15 @@ document.addEventListener("pointerdown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.isComposing) return;
-  if ($("chat-menu").classList.contains("hidden")) closeNote();
+  if ($("chat-menu").classList.contains("hidden")) return closeNote();
+  event.preventDefault();
   closeChatMenu();
 });
-$("transcript").addEventListener("scroll", closeChatMenu);
+document.addEventListener("scroll", closeChatMenu, true);
+document.addEventListener("close", (event) => {
+  if (event.target.contains($("chat-menu"))) closeChatMenu();
+  if (event.target.contains($("toast"))) $("toast").classList.add("hidden");
+}, true);
 window.addEventListener("blur", closeChatMenu);
 window.addEventListener("resize", closeChatMenu);
 window.addEventListener("resize", () => {
@@ -913,11 +966,13 @@ function shareCard(item, account) {
     type: "button", class: "share-card", title: "在当前店铺的比特窗口打开商品",
     onclick: () => openSharedItem(account, id),
     oncontextmenu: (event) => {
-      event.preventDefault();
+      const field = event.target.closest(".share-price, .share-name, .muted")
+        || event.currentTarget.querySelector(".share-name");
       openChatMenu(event, [
         ["使用比特浏览器打开", () => openSharedItem(account, id)],
         ["使用系统浏览器打开", () => openSharedItem(account, id, "system")],
         ["复制商品链接", () => copyText("https://www.goofish.com/item?id=" + encodeURIComponent(id))],
+        textCopyItem(field, field.matches(".share-price") ? "复制价格" : field.matches(".share-name") ? "复制商品标题" : "复制"),
       ]);
     },
   }, ...shareContent(item, true));
@@ -1090,7 +1145,7 @@ $("reply-text").addEventListener("paste", (event) => {
 });
 $("image-cancel").addEventListener("click", clearPendingImage);
 
-// 桌面窗口没有默认右键菜单。仅回复框接受图片，备注框只插入文字。
+// 仅回复框接受图片，其他输入框只插入文字。
 async function pasteInput(box) {
   box.focus();
   try {
@@ -1109,25 +1164,28 @@ async function pasteInput(box) {
 
 function inputMenu(event) {
   event.preventDefault();
-  const box = event.currentTarget;
+  const box = event.target;
+  const editable = !box.readOnly && !box.disabled;
+  const sensitive = box.matches('#set-ai-key, [type="password"]');
+  const value = box.value;
   const { selectionStart: start, selectionEnd: end } = box;
-  const selected = box.value.slice(start, end);
-  const items = [["粘贴", () => pasteInput(box)]];
-  if (selected) {
-    items.unshift(["剪切", async () => {
+  // 数字框不支持 setSelectionRange，仅复制所选数字或整个值。
+  const selected = start !== null ? value.slice(start, end) : document.activeElement === box ? getSelection().toString() : "";
+  const items = [];
+  if (editable && !sensitive && selected && start !== null) {
+    items.push(["剪切", async () => {
       // 复制失败时不删除，避免文字丢失。
       try { await navigator.clipboard.writeText(selected); }
       catch (error) { setMessage(`剪切失败：${clipboardError(error)}`, true); return; }
-      // 点菜单时输入框失焦，选区要重新设回再删。
-      box.focus();
+      if (document.activeElement !== box || box.value !== value) return;
       box.setSelectionRange(start, end);
       document.execCommand("delete");
-    }], ["复制", () => copyText(selected)]);
+    }]);
   }
-  openChatMenu(event, items);
+  if (!sensitive && value) items.push(["复制", () => copyText(selected || value)]);
+  if (editable) items.push(["粘贴", () => pasteInput(box)]);
+  if (items.length) openChatMenu(event, items);
 }
-$("reply-text").addEventListener("contextmenu", inputMenu);
-$("note-text").addEventListener("contextmenu", inputMenu);
 
 // 拖入图片：与选择文件、粘贴截图同一入口，仍需点“发送图片”；在窗口其他位置松手时拦截，防止 WebView 直接打开文件。
 let dragDepth = 0;

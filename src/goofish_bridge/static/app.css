@@ -307,9 +307,9 @@ textarea.field { resize: vertical; }
 .kv { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 6px 10px; font-size: 13px; }
 .kv .k { color: var(--muted); }
 
-.toast { position: absolute; right: 20px; bottom: 20px; max-width: 420px; z-index: 30; padding: 10px 14px; border-radius: 10px; background: var(--text); color: var(--panel); font-size: 13px; line-height: 1.5; box-shadow: var(--shadow-float); white-space: pre-line; }
+.toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; z-index: 30; padding: 10px 14px; border-radius: 10px; background: var(--text); color: var(--panel); font-size: 13px; line-height: 1.5; box-shadow: var(--shadow-float); white-space: pre-line; }
 .toast.error { background: var(--bad-strong); color: #fff; }
-/* 聊天记录右键菜单：位置由 app.js 按鼠标坐标设置 */
+/* 全局右键菜单：位置由 app.js 按鼠标坐标设置 */
 .chat-menu { position: fixed; z-index: 40; min-width: 140px; padding: 4px; display: grid; gap: 2px; background: var(--panel); border-radius: 10px; box-shadow: var(--shadow-float); }
 .chat-menu-item { padding: 6px 12px; border: none; border-radius: 6px; background: none; text-align: left; white-space: nowrap; cursor: pointer; }
 .chat-menu-item:hover, .chat-menu-item:focus-visible { background: var(--hover); outline: none; }
