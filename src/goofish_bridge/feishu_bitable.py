@@ -18,7 +18,9 @@ class BitableError(ValueError):
 
 
 def _message(code):
-    if code in {99991672, 91403, 1254302}:
+    if code == 99991672:
+        return "飞书应用权限不足，请在飞书开放平台为当前应用开通多维表格读写权限（bitable:app），发布版本后重试"
+    if code in {91403, 1254302}:
         return "飞书权限不足，请检查应用的多维表格权限和表格访问权限"
     if code in {10003, 10014, *TOKEN_CODES}:
         return "飞书应用凭证无效，请核对当前应用"

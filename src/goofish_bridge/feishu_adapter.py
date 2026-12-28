@@ -117,7 +117,7 @@ def feishu_env_names(raw) -> tuple[str, str, str]:
 
 def raw_credentials(raw, owner=True):
     """返回 [App ID, Secret, 本人 OPEN_ID]；owner 为假时（界面绑定前）不要求 OPEN_ID。飞书固定直连。"""
-    values = [os.getenv(name, "") for name in feishu_env_names(raw)]
+    values = [os.getenv(name, "").strip() for name in feishu_env_names(raw)]
     if not owner and not all(values[:2]):
         raise ValueError("请先填写并保存飞书 App ID 和 App Secret")
     if owner and not all(values):

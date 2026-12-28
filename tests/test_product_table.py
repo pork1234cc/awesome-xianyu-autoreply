@@ -228,7 +228,9 @@ def test_no_automatic_retry_or_secret_in_error(monkeypatch):
         json=lambda: {"code": 99991672, "msg": "hidden-detail"}))
     with pytest.raises(BitableError, match="权限不足") as failure:
         client.create_bitable("闲鱼工作台")
-    assert "hidden-detail" not in str(failure.value)
+    message = str(failure.value)
+    assert "hidden-detail" not in message
+    assert "bitable:app" in message and "发布" in message
 
 
 def test_http_contract_token_refresh_and_incomplete_pagination(monkeypatch):

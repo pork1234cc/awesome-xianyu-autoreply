@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from goofish_bridge import feishu_adapter
 from goofish_bridge.feishu_bitable import Bitable, BitableError, field_text
 from goofish_bridge.lifecycle import atomic_json
+from goofish_bridge.local_settings import feishu_binding_state
 from goofish_cli.core.crypto import decrypt_cookies, encrypt_cookies
 
 BASE_NAME = "闲鱼工作台"
@@ -202,14 +203,17 @@ class ProductTable:
 
     def _account(self):
         try:
-            app_id, secret, _ = feishu_adapter.raw_credentials(self.raw, owner=False)
+            app_id, secret, open_id = feishu_adapter.raw_credentials(self.raw, owner=False)
         except ValueError:
-            raise BitableError("请先在飞书推送中扫码创建机器人") from None
+            raise BitableError("缺少飞书应用凭证，请先在飞书推送中配置机器人") from None
         owner = feishu_adapter.load_owner(self.root)
-        if not owner or owner["app_id"] != app_id:
-            raise BitableError("请先在飞书推送中扫码创建机器人")
+        # 新应用在本人回复前就会建表。旧应用没有对应扫码记录时，只接受设置页已核验的本人绑定。
+        if owner and owner["app_id"] == app_id:
+            open_id = owner["open_id"]
+        elif feishu_binding_state(self.root, app_id, open_id) != "ok":
+            raise BitableError("无法确认表格编辑人，请在飞书推送中检查当前机器人的本人绑定")
         path = self.root / "feishu-products" / f"{_identifier(app_id)}.json"
-        return path, owner["open_id"], Bitable(app_id, secret)
+        return path, open_id, Bitable(app_id, secret)
 
     def status(self):
         try:

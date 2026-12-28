@@ -1103,17 +1103,28 @@ def test_feishu_table_failure_does_not_block_binding(server, feishu_env, feishu_
     assert server.get("/api/settings/feishu").json()["settings"]["binding"] == "ok"
 
 
-def test_feishu_products_independent_of_push(server, tmp_path, feishu_env, monkeypatch):
+@pytest.mark.parametrize("identity", ["scan", "binding", "binding_with_old_scan"])
+def test_feishu_products_independent_of_push(server, tmp_path, feishu_env, monkeypatch, identity):
     from goofish_bridge import feishu_adapter, product_table
 
     url = "/api/feishu/products"
     monkeypatch.setenv("FEISHU_ENABLED", "false")
     assert server.get(url).json()["products"]["state"] == "unconfigured"
     assert server.post(url + "/ensure", {}).status_code == 400
-    feishu_adapter.save_owner(tmp_path, "cli_app", "ou_owner")
+    if identity == "scan":
+        feishu_adapter.save_owner(tmp_path, "cli_app", "ou_owner")
+    else:
+        feishu_env()
+        if identity == "binding_with_old_scan":
+            feishu_adapter.save_owner(tmp_path, "cli_old", "ou_old")
+        settings = server.get("/api/settings/feishu").json()["settings"]
+        assert settings["binding"] == "ok" and not settings["owner"]
+    assert server.get(url).json()["products"]["state"] == "idle"
+    assert not (tmp_path / "feishu-products").exists()
     release = threading.Event()
 
     def fake_request(self, method, path, *, params=None, json=None):
+        assert self._credentials == {"app_id": "cli_app", "app_secret": os.environ["FEISHU_APP_SECRET"]}
         if path == "/bitable/v1/apps":
             assert release.wait(5)
             return {"app": {"app_token": "hiddenBase"}}
@@ -1133,11 +1144,35 @@ def test_feishu_products_independent_of_push(server, tmp_path, feishu_env, monke
     assert server.post("/api/feishu/register/start", {}).status_code == 400
     release.set()
     status = wait_state(server, url, "products", "ready")
-    assert status["openable"] and "hidden" not in str(status)
+    assert status["openable"]
+    assert all(value not in str(status) for value in ("hidden", "ou_owner", os.environ["FEISHU_APP_SECRET"]))
     assert server.post(url + "/preview", {}, token="wrong").status_code == 401
     rows = server.post(url + "/preview", {}).json()["rows"]
     assert rows[0]["fields"]["比特窗口序号"] == "45" and "hidden" not in str(rows)
     assert server.get("/api/settings/feishu").json()["settings"]["enabled"] is False
+    if identity != "scan":
+        assert server.get("/api/settings/feishu").json()["settings"] == settings
+        assert (tmp_path / "feishu-binding.json").is_file() and not (tmp_path / ".env").exists()
+
+
+@pytest.mark.parametrize("problem", ["wrong_app", "wrong_user", "damaged", "missing_secret", "blank_user"])
+def test_feishu_products_reject_unverified_binding(server, tmp_path, feishu_env, feishu_calls, monkeypatch, problem):
+    feishu_env()
+    if problem == "wrong_app":
+        monkeypatch.setenv("FEISHU_APP_ID", "cli_other")
+    elif problem == "wrong_user":
+        monkeypatch.setenv("OPEN_ID", "ou_other")
+    elif problem == "damaged":
+        (tmp_path / "feishu-binding.json").write_text("{", encoding="utf-8")
+    elif problem == "missing_secret":
+        monkeypatch.delenv("FEISHU_APP_SECRET")
+    else:
+        feishu_env(open_id=" ")
+        monkeypatch.setenv("OPEN_ID", " ")
+    url = "/api/feishu/products"
+    assert server.get(url).json()["products"]["state"] == "unconfigured"
+    assert server.post(url + "/ensure", {}).status_code == 400
+    assert not feishu_calls.tables and not feishu_calls.sent
 
 
 def test_product_preview_reuses_account_binding_and_reads_once(server, tmp_path, monkeypatch):

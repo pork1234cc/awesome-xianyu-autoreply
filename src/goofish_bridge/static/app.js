@@ -2683,8 +2683,10 @@ const products = {
 
 function renderProductTable() {
   const info = products.info;
+  const configured = feishu.settings?.app_id && feishu.settings.app_secret_set;
   const labels = {
-    unconfigured: ["未连接飞书", "idle"], idle: ["待建表", "warn"], running: ["正在准备", "warn"],
+    unconfigured: [configured ? "待绑定本人" : "待配置机器人", "idle"],
+    idle: ["待建表", "warn"], running: ["正在准备", "warn"],
     ready: ["已建表", "ok"], error: ["需检查", "bad"],
   };
   const [text, tone] = labels[info.state] || ["正在检查", "idle"];
