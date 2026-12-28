@@ -160,7 +160,11 @@
           <div class="row"><div id="sync-picker" class="picker"><button id="sync-pick" type="button" class="btn picker-btn" aria-haspopup="true" aria-expanded="false" title="选择要同步商品的闲鱼账号，可多选">选择账号</button><div id="sync-menu" class="picker-menu hidden"></div></div><button id="sync-items" class="btn" title="从所选账号绑定的比特窗口读取在售商品的标题、价格和闲鱼描述，并缓存主图；窗口未打开时以无头模式临时打开，读完自动关闭">同步商品</button><button id="new-item" class="btn primary">新增商品资料</button></div>
         </div>
         <div class="panel">
-          <div class="panel-head"><h2>商品列表</h2><span id="items-count" class="chip"></span></div>
+          <div class="panel-head">
+            <h2>商品列表</h2><span id="items-count" class="chip" aria-live="polite"></span>
+            <input id="items-search" class="field" type="search" inputmode="numeric" autocomplete="off"
+                   placeholder="按商品 ID 筛选" aria-label="按商品 ID 筛选" aria-controls="item-notes">
+          </div>
           <div class="tbl-wrap">
             <table class="table">
               <thead><tr><th>主图</th><th>商品 ID</th><th>标题</th><th>价格</th><th>资料</th><th>账号</th><th>更新时间</th><th></th></tr></thead>
@@ -567,6 +571,7 @@
                   <h3 class="group-title">商品资料</h3>
                   <ul>
                     <li>点<b>选择账号</b>勾选账号，再点<b>同步商品</b>，从比特窗口读取在售商品的标题、价格、主图和闲鱼描述。读描述时每个商品要隔几秒，第一次同步较慢，之后只读新商品和有变化的商品。</li>
+                    <li>在<b>商品列表</b>右上角输入完整或部分商品 ID，列表会立即显示匹配的商品。清空输入框即可查看全部商品。</li>
                     <li>主图保存在本地，点缩略图可放大查看。主图地址变化或本地图片丢失时，下次同步会重新下载。下载失败保留旧图，商品下架也会保留主图。</li>
                     <li>在资料里写清这个商品的规格、成色、配件等，AI 会据此回答买家的商品问题。全店通用的发货、售后等写在<b>知识库</b>。</li>
                     <li>虚拟商品可以在<b>发货说明</b>里写网盘链接、激活方式等，无需物流发货时自动带出，发货前还能改。发货说明只发给已付款的买家，AI 回复时不会用到。</li>

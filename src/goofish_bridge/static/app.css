@@ -351,6 +351,7 @@ textarea.field { resize: vertical; }
 /* 规则表：范围、匹配、状态和操作列不换行并收缩到内容宽度，剩余宽度留给关键词与回复。 */
 #tab-rules .table td:not(.wrap) { white-space: nowrap; width: 1%; }
 /* 商品表：ID、价格、账号、时间和操作列不换行并收缩到内容宽度，资料列限宽，编辑、删除按钮不被挤压。 */
+#items-search { margin-left: auto; width: min(224px, 50%); min-height: 32px; font-size: 13px; }
 #tab-items .table td:not(.wrap) { white-space: nowrap; width: 1%; }
 #tab-items .table td.item-notes-cell { max-width: 280px; }
 .item-thumb { display: grid; place-items: center; width: 54px; height: 54px; padding: 0; border-radius: 8px;

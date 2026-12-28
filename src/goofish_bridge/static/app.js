@@ -1584,7 +1584,8 @@ if (PAGE_SIZES.includes(prefs.itemPageSize)) itemPager.size = prefs.itemPageSize
 $("items-size").value = String(itemPager.size);
 
 function renderItems() {
-  const { notes } = state.items;
+  const query = $("items-search").value.trim();
+  const notes = query ? state.items.notes.filter((note) => note.item_id.includes(query)) : state.items.notes;
   const pages = Math.max(1, Math.ceil(notes.length / itemPager.size));
   // 删除或重新同步后总数变少时，停在仍存在的最后一页。
   itemPager.page = Math.min(itemPager.page, pages - 1);
@@ -1600,13 +1601,18 @@ function renderItems() {
         try { await api("/api/items/delete", { item_id: note.item_id }); } catch (error) { setMessage(error.message, true); }
         refreshItems();
       }))))
-    : [h("tr", {}, h("td", { colspan: 8, class: "muted" }, "暂无商品，可点“同步商品”或“新增商品资料”"))]));
+    : [h("tr", {}, h("td", { colspan: 8, class: "muted" },
+      query ? "没有匹配的商品，请检查商品 ID" : "暂无商品，可点“同步商品”或“新增商品资料”"))]));
   $("items-count").textContent = `${notes.length} 个`;
   $("items-page").textContent = `第 ${itemPager.page + 1} / ${pages} 页`;
   $("items-total").textContent = `共 ${notes.length} 个商品`;
   $("items-prev").disabled = itemPager.page === 0;
   $("items-next").disabled = itemPager.page >= pages - 1;
 }
+$("items-search").addEventListener("input", () => {
+  itemPager.page = 0;
+  if (state.items) renderItems();
+});
 $("items-prev").addEventListener("click", () => { itemPager.page -= 1; renderItems(); });
 $("items-next").addEventListener("click", () => { itemPager.page += 1; renderItems(); });
 $("items-size").addEventListener("change", (event) => {
