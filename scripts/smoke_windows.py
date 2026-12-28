@@ -15,11 +15,13 @@ def main() -> None:
     import webview
     from playwright.sync_api import sync_playwright
 
-    from goofish_bridge import __version__, desktop
+    from goofish_bridge import APP_NAME, __version__, desktop
     from goofish_bridge.web_api import STATIC_DIR
     from goofish_cli.core.sign import generate_sign
 
     assert sys.frozen and __version__ == sys.argv[1]
+    assert Path(sys.executable).name == f"{APP_NAME}.exe"
+    assert f"{APP_NAME} V{__version__}" == desktop.APP_TITLE
     bundle = Path(sys._MEIPASS)
     for name in ("data", "accounts", ".env", "logs"):
         assert not (bundle / name).exists(), name

@@ -1,8 +1,10 @@
-"""Windows 桌面单文件配置，文件名作为发布产物名。"""
+"""Windows 桌面单文件配置，EXE 使用桌面产品名。"""
 
 from pathlib import Path
 
 from PyInstaller.utils.hooks import copy_metadata
+
+from goofish_bridge import APP_NAME
 
 root = Path(SPECPATH).parent
 static = root / "src/goofish_bridge/static"
@@ -36,7 +38,7 @@ exe = EXE(
     analysis.scripts,
     analysis.binaries,
     datas,
-    name=Path(SPEC).stem,
+    name=APP_NAME,
     icon=str(static / "app.ico"),
     console=False,
     upx=False,

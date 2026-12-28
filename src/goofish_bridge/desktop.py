@@ -14,7 +14,7 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from goofish_bridge import __version__, ui_prefs
+from goofish_bridge import APP_NAME, __version__, ui_prefs
 from goofish_bridge.config import Config
 from goofish_bridge.store import Store
 from goofish_bridge.web_api import STATIC_DIR, BridgeControl, serve
@@ -25,6 +25,7 @@ _exiting = threading.Event()
 _instance: dict = {}
 ERROR_ALREADY_EXISTS = 183
 ASFW_ANY = 0xFFFFFFFF
+APP_TITLE = f"{APP_NAME} V{__version__}"
 
 
 def start_server(config: Config, port=0, timeout=15):
@@ -225,7 +226,7 @@ def allow_clipboard_read(form) -> None:
 
 def show_message(message: str) -> None:
     try:
-        ctypes.windll.user32.MessageBoxW(None, message, "闲鱼自动回复", 0x30)
+        ctypes.windll.user32.MessageBoxW(None, message, APP_NAME, 0x30)
     except (AttributeError, OSError):
         print(message, flush=True)
 
@@ -273,14 +274,14 @@ class TrayWindow:
         if not self.stopping.acquire(blocking=False):
             return
         try:
-            self.set_title("闲鱼自动回复：正在停止服务…")
+            self.set_title(f"{APP_NAME}正在停止服务…")
             control = self.control_factory(self.root)
             control.begin("stop", wait=True)
             result = control.snapshot()["result"] or {}
             if result.get("code") in {"STOPPED", "ALREADY_STOPPED"}:
                 exit_ui()
                 return
-            self.set_title(f"闲鱼自动回复 V{__version__}")
+            self.set_title(APP_TITLE)
             self.show()
             reason = result.get("next_action") or result.get("code") or "未知原因"
             show_message(f"服务未能停止，界面保持打开。\n\n{reason}")
@@ -299,7 +300,7 @@ class TrayWindow:
 
         menu = pystray.Menu(pystray.MenuItem("打开界面", self.show, default=True),
                             pystray.MenuItem("停止并退出", stop_in_background))
-        self.icon = pystray.Icon("xianyu_auto_reply", tray_image(), f"闲鱼自动回复 V{__version__}", menu)
+        self.icon = pystray.Icon("xianyu_auto_reply", tray_image(), APP_TITLE, menu)
         self.icon.run_detached()
 
 
@@ -325,7 +326,7 @@ def run_desktop(config: Config, browser=False, port=0) -> int:
             _exiting.clear()
             # pywebview 默认拦截图片拖动并取消下载：聊天图片要能拖到窗口外，“图片另存为”经下载弹出保存对话框。
             webview.settings["ALLOW_DOWNLOADS"] = True
-            window = webview.create_window(f"闲鱼自动回复 V{__version__}", url, width=width, height=height,
+            window = webview.create_window(APP_TITLE, url, width=width, height=height,
                                            min_size=MIN_WINDOW_SIZE, draggable=True,
                                            background_color=window_background(config.root))
 

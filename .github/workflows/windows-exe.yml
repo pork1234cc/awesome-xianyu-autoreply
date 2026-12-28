@@ -9,13 +9,13 @@ permissions:
   contents: read
 
 env:
-  EXE: XianyuAutoReply-windows-x64.exe
+  EXE: 闲鱼工作台.exe
   PYTHONUTF8: "1"
 
 jobs:
   build:
     # 发布草稿已手工附上同名文件时，保留该附件。
-    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'XianyuAutoReply-windows-x64.exe')
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, '闲鱼工作台.exe')
     runs-on: windows-latest
     timeout-minutes: 30
     steps:

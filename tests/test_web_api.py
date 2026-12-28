@@ -349,7 +349,9 @@ def test_bridge_endpoint_starts_operation(server):
 
 def test_static_page_is_served_without_token_with_csp(server):
     page = server.http.get(server.url + "/")
-    assert page.status_code == 200 and f"<title>闲鱼自动回复 V{__version__}</title>" in page.text
+    assert page.status_code == 200 and f"<title>闲鱼工作台 V{__version__}</title>" in page.text
+    assert "</svg><span>闲鱼工作台</span>" in page.text
+    assert "<span>闲鱼工作台</span>" in page.text.split('id="section-about"', 1)[1]
     # 左栏品牌不显示版本号（2026-11-26 用户要求），版本只在“关于”页显示。
     assert "<small>" not in page.text and f"<span>V{__version__}</span>" in page.text
     assert page.headers["Content-Security-Policy"].startswith("default-src 'self'")

@@ -106,7 +106,7 @@ def test_window_mode_opens_url_and_stops_server_on_close(tmp_path, monkeypatch, 
                                                                       settings=settings))
     assert desktop.run_desktop(config(tmp_path)) == 0
     # 窗口标题保留名称和版本（任务栏、Alt+Tab 显示），显示后标题栏不画图标和文字（用户要求）。
-    assert seen["title"] == f"闲鱼自动回复 V{__version__}" and seen["status"] == 200
+    assert seen["title"] == f"闲鱼工作台 V{__version__}" and seen["status"] == 200
     assert seen["caption_hwnd"] == 1234
     # 任务栏、Alt+Tab 用程序自己的图标（开发时不再显示 python.exe 图标）。
     assert seen["icon"] == str(desktop.APP_ICON)
@@ -180,7 +180,10 @@ def test_stop_failure_keeps_window_open(tmp_path, monkeypatch, tray):
     calls, messages, window = [], [], Window()
     monkeypatch.setattr(desktop, "show_message", messages.append)
     tray_window = desktop.TrayWindow(window, tmp_path, control("LOCKED", calls))
+    titles = []
+    monkeypatch.setattr(tray_window, "set_title", titles.append)
     tray_window.stop_and_exit()
+    assert titles == ["闲鱼工作台正在停止服务…", f"闲鱼工作台 V{__version__}"]
     assert window.calls == ["show"] and not desktop._exiting.is_set()
     assert "服务未能停止" in messages[0] and "请稍后重试" in messages[0]
 

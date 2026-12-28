@@ -15,6 +15,8 @@ import runpy
 import sys
 from pathlib import Path
 
+from goofish_bridge import APP_NAME
+
 FROZEN = bool(getattr(sys, "frozen", False))
 
 
@@ -42,7 +44,7 @@ def show_error(message: str) -> None:
     try:
         import ctypes
 
-        ctypes.windll.user32.MessageBoxW(None, message, "闲鱼自动回复", 0x10)
+        ctypes.windll.user32.MessageBoxW(None, message, APP_NAME, 0x10)
     except (AttributeError, OSError):
         print(message, file=sys.stderr)
 

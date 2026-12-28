@@ -10,15 +10,17 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+from goofish_bridge import APP_NAME
+
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = ROOT / "scripts/XianyuAutoReply-windows-x64.spec"
+SPEC = ROOT / "scripts/XianyuWorkbench.spec"
 
 
 def build(output: Path) -> Path:
     subprocess.run([
         sys.executable, "-m", "PyInstaller", "--distpath", str(output), str(SPEC),
     ], cwd=ROOT, check=True)
-    return output / SPEC.with_suffix(".exe").name
+    return output / f"{APP_NAME}.exe"
 
 
 def verify(exe: Path) -> None:
@@ -45,8 +47,9 @@ def main() -> None:
     target = ROOT / "dist" / exe.name
     target.parent.mkdir(exist_ok=True)
     if target.exists():
-        # 本地重复构建时保留旧的发布文件。
-        target = target.with_stem(f"{exe.stem}-{staging.name.removeprefix('windows-')}")
+        # 旧包可能正在运行，隔离新包并保持 EXE 原名。
+        target = target.parent / staging.name / exe.name
+        target.parent.mkdir()
     exe.rename(target)
     print(f"打包及自检通过：{target}")
 

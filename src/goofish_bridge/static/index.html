@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>闲鱼自动回复 V__VERSION__</title>
+  <title>__APP_NAME__ V__VERSION__</title>
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
   <!-- 左栏：店铺账号上下排列（头像右上角未读数、右下角在线状态），底部为功能导航与服务状态；
        “店铺账号（N）”标题固定在店铺列表上方，点击显示全部账号的会话 -->
   <nav class="rail" aria-label="账号与功能">
-    <div class="brand"><svg class="logo" viewBox="0 0 1024 1024" aria-hidden="true"><rect x="32" y="32" width="960" height="960" rx="220" fill="#17191c"/><rect x="170" y="230" width="684" height="470" rx="197" fill="#ffd91a"/><path d="M260 660H420L230 820Z" fill="#ffd91a"/><circle cx="342" cy="465" r="62" fill="#17191c"/><circle cx="512" cy="465" r="62" fill="#17191c"/><circle cx="682" cy="465" r="62" fill="#17191c"/></svg><span>闲鱼自动回复</span></div>
+    <div class="brand"><svg class="logo" viewBox="0 0 1024 1024" aria-hidden="true"><rect x="32" y="32" width="960" height="960" rx="220" fill="#17191c"/><rect x="170" y="230" width="684" height="470" rx="197" fill="#ffd91a"/><path d="M260 660H420L230 820Z" fill="#ffd91a"/><circle cx="342" cy="465" r="62" fill="#17191c"/><circle cx="512" cy="465" r="62" fill="#17191c"/><circle cx="682" cy="465" r="62" fill="#17191c"/></svg><span>__APP_NAME__</span></div>
     <div class="rail-sep"></div>
     <button type="button" id="rail-all" class="rail-all" title="显示全部账号的会话"></button>
     <div class="accs-box">
@@ -445,6 +445,10 @@
 
             <div id="section-about" class="panel sp hidden" data-panel="about">
               <div class="sp-body tight">
+                <div class="kv">
+                  <span class="k">应用名称</span>
+                  <span>__APP_NAME__</span>
+                </div>
                 <div class="kv">
                   <span class="k">当前版本</span>
                   <span>V__VERSION__</span>

@@ -21,6 +21,7 @@ except (AttributeError, OSError):
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_ROOT = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP_ROOT / "src"))
+from goofish_bridge import APP_NAME  # noqa: E402
 from goofish_bridge.config import data_root  # noqa: E402
 from goofish_bridge.lifecycle import evidence, file_lock, lock_available  # noqa: E402
 
@@ -225,7 +226,7 @@ def stop(root, timeout):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="闲鱼自动回复服务管理")
+    parser = argparse.ArgumentParser(description=f"{APP_NAME}服务管理")
     parser.add_argument("operation", choices=["doctor", "start", "stop", "restart", "status"])
     parser.add_argument("--instance")
     parser.add_argument("--timeout", type=float, default=90)

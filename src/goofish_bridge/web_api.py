@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from goofish_bridge import (
+    APP_NAME,
     __version__,
     account_admin,
     item_images,
@@ -687,8 +688,9 @@ def make_handler(api: Api, token: str):
                                                    "frame-ancestors 'none'"}
                 content = (STATIC_DIR / name).read_bytes()
                 if name == "index.html":
-                    # 页面标题的版本号随包版本（pyproject）填入；主题与界面记忆项按数据目录里保存的写进 <html>。
+                    # 页面与桌面窗口共用产品名和版本，主题与界面记忆项取自数据目录。
                     prefs = ui_prefs.load(api.root)
+                    content = content.replace(b"__APP_NAME__", html.escape(APP_NAME).encode("utf-8"))
                     content = content.replace(b"__VERSION__", __version__.encode("ascii"))
                     content = content.replace(b"__THEME__", prefs.get("theme", "system").encode("ascii"))
                     content = content.replace(b"__PREFS__", html.escape(json.dumps(prefs, ensure_ascii=False)).encode("utf-8"))
