@@ -744,56 +744,31 @@ async function chatAction(path, extra = {}) {
 
 // 预览复用已加载的闲鱼图片或本地 blob 地址，不改变气泡尺寸和聊天记录的滚动位置。
 const chatZoom = $("chat-zoom");
-let chatZoomTimer;
-function cancelChatZoomTimer() {
-  clearTimeout(chatZoomTimer);
-  chatZoomTimer = null;
-}
 
 function closeChatZoom() {
-  cancelChatZoomTimer();
-  chatZoom.classList.remove("pinned");
-  chatZoom.replaceChildren();
+  chatZoom.close();
+  // 右键菜单和提示也可能挂在弹窗内，只移除大图。
+  chatZoom.querySelector("img")?.remove();
 }
 
-function showChatZoom(img, pinned) {
-  cancelChatZoomTimer();
+function showChatZoom(img) {
   if (!img.isConnected || img.naturalWidth <= 1 || img.naturalHeight <= 1) return;
-  if (chatZoom.firstChild?.src !== img.src) {
-    const large = img.cloneNode();
-    large.removeAttribute("loading");
-    large.style.setProperty("--ratio", img.naturalWidth / img.naturalHeight);
-    // 小图也放大，最多为原宽的三倍，避免图标铺满窗口。
-    large.style.maxWidth = `${img.naturalWidth * 3}px`;
-    chatZoom.replaceChildren(large);
-  }
-  chatZoom.classList.toggle("pinned", pinned);
+  const large = img.cloneNode();
+  large.removeAttribute("loading");
+  large.style.setProperty("--ratio", img.naturalWidth / img.naturalHeight);
+  // 普通竖图完整显示，超长截图保留可读宽度，允许在预览区内滚动。
+  if (img.naturalHeight > img.naturalWidth * 2.5) large.classList.add("long-image");
+  large.style.maxWidth = `${img.naturalWidth * 3}px`;
+  chatZoom.append(large);
+  chatZoom.showModal();
   chatZoom.scrollTop = 0;
 }
 
-function hideHoverZoom() {
-  if (!chatZoom.classList.contains("pinned")) closeChatZoom();
-}
-
-// 关闭固定大图时浏览器会重新触发缩略图的 pointerenter，等鼠标实际移动后才再次预览。
-function scheduleChatZoom(event) {
-  if (chatZoomTimer || chatZoom.firstChild || event.pointerType === "touch" || event.buttons) return;
-  const img = event.target;
-  if (!img.complete || !img.naturalWidth || !img.matches(":hover")) return;
-  chatZoomTimer = setTimeout(() => {
-    if (img.matches(":hover") && $("chat-menu").classList.contains("hidden")) showChatZoom(img, false);
-    else chatZoomTimer = null;
-  }, 180);
-}
-
 function chatImage(attrs) {
-  return h("img", { class: "chat-image", ...attrs, onpointermove: scheduleChatZoom, onload: scheduleChatZoom,
-                    onpointerleave: hideHoverZoom, oncontextmenu: hideHoverZoom, ondragstart: hideHoverZoom,
-                    onclick: (event) => showChatZoom(event.target, true) });
+  return h("img", { class: "chat-image", ...attrs, onclick: (event) => showChatZoom(event.currentTarget) });
 }
 
 chatZoom.addEventListener("click", closeChatZoom);
-$("transcript").addEventListener("scroll", hideHoverZoom);
 window.addEventListener("blur", closeChatZoom);
 
 // 闲鱼图片（客户图片与本人在 App 发的图片）只显示图片 CDN 地址（与 CSP 一致）。
@@ -983,7 +958,6 @@ async function refreshTranscript() {
     const signature = JSON.stringify(messages);
     if (signature === state.lastTranscript) return;
     const box = $("transcript");
-    hideHoverZoom();
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40 || !state.lastTranscript;
     state.lastTranscript = signature;
     // 气泡不带头像（2026-11-26 本人要求）：买家靠左白底，我方靠右黄底，系统提示居中。

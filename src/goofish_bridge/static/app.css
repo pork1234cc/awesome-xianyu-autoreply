@@ -216,13 +216,13 @@ textarea.field { resize: vertical; }
 .bubble.sys .bcol { align-items: center; }
 .bubble.sys .bub { background: var(--selected); font-size: 12px; color: var(--muted); padding: 4px 12px; border-radius: 12px; text-align: center; }
 .chat-image { display: block; max-width: 220px; max-height: 220px; border-radius: 8px; cursor: zoom-in; }
-/* 悬停预览不抢鼠标，仍能在缩略图上右键或拖出图片。点击固定后可滚动查看长图。 */
-#chat-zoom { position: fixed; inset: 0; z-index: 35; display: flex; pointer-events: none; background: rgba(15, 17, 20, .48); }
-#chat-zoom:empty { display: none; }
-#chat-zoom img { width: min(92vw, calc(88vh * var(--ratio))); max-height: none; flex: none; margin: auto;
-  background: var(--panel); box-shadow: var(--shadow-float); cursor: zoom-out; }
-#chat-zoom.pinned { pointer-events: auto; overflow: auto; overscroll-behavior: contain; padding: 16px; cursor: zoom-out; }
-#chat-zoom.pinned img { width: clamp(60vw, calc(88vh * var(--ratio)), min(92vw, 100%)); }
+/* 点击打开，四周各留 4% 空间。超长截图只在预览区内滚动。 */
+#chat-zoom[open] { --preview-height: 92vh; display: flex; width: 92vw; height: var(--preview-height);
+  padding: 0; background: transparent; box-shadow: none; overflow: auto; overscroll-behavior: contain; cursor: zoom-out; }
+#chat-zoom::backdrop { background: rgba(15, 17, 20, .48); cursor: zoom-out; }
+#chat-zoom img { width: min(100%, calc(var(--preview-height) * var(--ratio))); max-height: none; flex: none;
+  margin: auto; background: var(--panel); box-shadow: var(--shadow-float); cursor: zoom-out; }
+#chat-zoom img.long-image { width: 60vw; }
 .image-preview { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: center; flex: none; }
 .image-preview img { max-height: 80px; max-width: 160px; border-radius: 8px; border: 1px solid var(--line); }
 /* 输入区：输入框、图片按钮、状态提示与发送按钮收在一个圆角框内 */
