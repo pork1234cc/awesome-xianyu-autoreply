@@ -19,6 +19,7 @@ from goofish_cli.core.sign import decrypt, generate_mid, generate_uuid
 from goofish_cli.core.token import get_access_token
 from goofish_cli.core.ws import (
     WS_URL,
+    SyncPositionError,
     _handshake_headers,
     ack_diff_frame,
     build_ack,
@@ -226,8 +227,8 @@ class ProbeConnection:
                 state = await self._sync_request(sync_state_frame(generate_mid()), "查询同步位置")
                 try:
                     confirmation = ack_diff_frame(generate_mid(), state)
-                except ConnectionError:
-                    log.warning("IM 服务端同步位置无效，重新连接")
+                except SyncPositionError as exc:
+                    log.warning("%s，重新连接", exc)
                     raise
                 # 查询期间的重复指令合并。
                 self._sync_requested.clear()

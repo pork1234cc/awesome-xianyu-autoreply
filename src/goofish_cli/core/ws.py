@@ -73,14 +73,45 @@ def sync_state_frame(mid: str) -> dict[str, Any]:
     return {"lwp": "/r/SyncStatus/getState", "headers": {"mid": mid}, "body": [{"topic": "sync"}]}
 
 
+class SyncPositionError(ConnectionError):
+    """只传递本地校验原因，不带服务端字段原文。"""
+
+    def __init__(self, reason: str):
+        super().__init__(f"IM 同步位置无效（{reason}）")
+
+
+def _is_minus_one_state(state: dict[str, Any]) -> bool:
+    """部分账号的 getState 成功回包携带整数 -1，只接受实测的完整同步结构。"""
+    tag = state.get("tooLong2Tag")
+    timestamp = state.get("timestamp")
+    return (
+        state["pts"] == -1
+        and all(state.get(key) == "sync" for key in ("topic", "channel", "pipeline"))
+        and all(type(state.get(key)) is int and state[key] == 0 for key in ("highPts", "seq"))
+        and type(timestamp) is int and timestamp > 0
+        and isinstance(tag, str) and bool(tag.strip())
+    )
+
+
 def ack_diff_frame(mid: str, state: Any) -> dict[str, Any]:
     """保留 getState 返回的位置、序号和扩展字段，不能自行重置。"""
-    if not isinstance(state, dict) or state.get("topic", "sync") != "sync":
-        raise ConnectionError("IM 同步位置结构异常")
-    pts = state.get("pts")
-    if not ((type(pts) is int and pts >= 0)
-            or (isinstance(pts, str) and pts.isascii() and pts.isdecimal())):
-        raise ConnectionError("IM 同步位置缺失或无效")
+    if state is None:
+        raise SyncPositionError("回包为空")
+    if not isinstance(state, dict):
+        raise SyncPositionError("回包类型为列表" if isinstance(state, list) else "回包不是对象")
+    if state.get("topic", "sync") != "sync":
+        raise SyncPositionError("主题不匹配")
+    if "pts" not in state:
+        raise SyncPositionError("缺少 pts")
+    pts = state["pts"]
+    if type(pts) is int:
+        if pts < 0 and not _is_minus_one_state(state):
+            raise SyncPositionError("pts 为负数且不符合特殊位置格式")
+    elif isinstance(pts, str):
+        if not (pts.isascii() and pts.isdecimal()):
+            raise SyncPositionError("pts 为非数字字符串")
+    else:
+        raise SyncPositionError("pts 类型异常")
     return {"lwp": "/r/SyncStatus/ackDiff", "headers": {"mid": mid}, "body": [state]}
 
 

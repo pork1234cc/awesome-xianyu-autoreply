@@ -189,6 +189,56 @@ async def test_sync_ack_is_sent_after_registration_succeeds(monkeypatch):
     assert requests[-1]["body"] == [server.state], "不能用本机时间替代服务端位置"
 
 
+def special_sync_state():
+    """真实回包的字段结构，时间和标记使用测试值。"""
+    return {"topic": "sync", "channel": "sync", "pipeline": "sync", "tooLong2Tag": "test",
+            "pts": -1, "highPts": 0, "seq": 0, "timestamp": 123456}
+
+
+@pytest.mark.parametrize("online", [False, True])
+async def test_server_minus_one_position_is_confirmed_verbatim(monkeypatch, online):
+    server = SyncServer()
+    if not online:
+        server.state = special_sync_state()
+    async with sync_connection(monkeypatch, server) as client:
+        if online:
+            server.confirmed.clear()
+            server.state = special_sync_state()
+            server.incoming.put_nowait({"lwp": "/s/sync", "headers": {"mid": "refresh"},
+                                       "body": {"syncExtraType": {"type": 2}}})
+            await asyncio.wait_for(server.confirmed.wait(), 0.5)
+            await client.wait_ready(0.5)
+        assert client.ready.is_set()
+        assert client.recheck.is_set() == online
+        assert server.ack_replies == ([200, 200] if online else [200])
+        assert sum(f.get("lwp") == "/reg" for f in server.sent) == 1
+        assert [f["body"] for f in server.sent if f.get("lwp") == "/r/SyncStatus/ackDiff"][-1] == [
+            special_sync_state()]
+
+
+async def test_server_minus_one_requires_successful_confirmation(monkeypatch):
+    server = SyncServer(ack_code=400)
+    server.state = special_sync_state()
+    with pytest.raises(ConnectionError, match="同步确认被拒"):
+        async with sync_connection(monkeypatch, server):
+            pytest.fail("特殊位置未经服务端确认不能上线")
+    assert server.ack_replies == [400]
+
+
+@pytest.mark.parametrize("change", [
+    {"pts": -2}, {"pts": "-1"}, {"pts": -1.0}, {"topic": None}, {"channel": "other"},
+    {"pipeline": ""}, {"tooLong2Tag": None}, {"seq": False}, {"highPts": 1},
+    {"timestamp": 0}, {"timestamp": True},
+])
+async def test_negative_position_requires_complete_sync_state(monkeypatch, change):
+    server = SyncServer()
+    server.state = special_sync_state() | change
+    with pytest.raises(ConnectionError, match="同步位置"):
+        async with sync_connection(monkeypatch, server):
+            pytest.fail("不能确认不符合服务端特殊位置格式的负数")
+    assert not server.ack_replies
+
+
 @pytest.mark.parametrize(("path", "kind"), [
     ("/s/sync", 1), ("/s/sync_failover", 2), ("/s/para", 1), ("/s/vulcan", 2),
 ])
@@ -289,6 +339,27 @@ async def test_invalid_sync_state_never_confirms_a_guessed_position(monkeypatch,
     with pytest.raises(ConnectionError, match="同步位置"):
         async with sync_connection(monkeypatch, server):
             pytest.fail("无效位置不能上线")
+    assert not server.ack_replies
+
+
+@pytest.mark.parametrize(("state", "reason"), [
+    (None, "回包为空"),
+    ([], "回包类型为列表"),
+    ({"topic": "不应记录", "pts": 1}, "主题不匹配"),
+    ({"不应记录": 1, "seq": 0}, "缺少 pts"),
+    ({"pts": -123456789}, "pts 为负数"),
+    ({"pts": "不应记录"}, "pts 为非数字字符串"),
+])
+async def test_sync_failure_logs_only_the_validation_reason(monkeypatch, caplog, state, reason):
+    server = SyncServer()
+    server.state = state
+    with pytest.raises(ConnectionError, match="同步位置") as error:
+        async with sync_connection(monkeypatch, server):
+            pytest.fail("无效位置不能上线")
+    assert reason in caplog.text
+    assert reason in str(error.value)
+    assert "不应记录" not in caplog.text + str(error.value)
+    assert "123456789" not in caplog.text + str(error.value)
     assert not server.ack_replies
 
 
