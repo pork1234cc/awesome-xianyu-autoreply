@@ -138,7 +138,8 @@ def test_link_label_is_not_proof_of_an_item():
 
 
 def test_only_current_account_listed_items_can_be_sent(store, tmp_path):
-    api = Api(tmp_path, {}, store, None)
+    process = {"alive": True, "accounts": [{"key": "A1", "state": "ONLINE"}]}
+    api = Api(tmp_path, {}, store, None, bridge_evidence=lambda root: process)
     store.save_item_note("789", "资料", "手填", "A1", "2")
     status, result = api.handle("GET", "/api/share-items", {"account": "A1"}, {})
     assert status == 200 and [item["item_id"] for item in result["items"]] == ["123"]
@@ -151,6 +152,11 @@ def test_only_current_account_listed_items_can_be_sent(store, tmp_path):
     store.ingest(native("888"))
     for invalid in ("456", "789", "0", "1&url=abc"):
         assert send(invalid)[0] == 400
+    # 聊天窗口还在时停止监控，不允许从旧窗口继续读取商品或发送卡片。
+    process["alive"] = False
+    assert api.handle("GET", "/api/share-items", {"account": "A1"}, {})[0] == 400
+    assert send("123")[0] == 400
+    process["alive"] = True
     status, result = send("123")
     assert status == 200
     task = store.task(result["task_id"])

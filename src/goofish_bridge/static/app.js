@@ -72,6 +72,7 @@ const AVATAR_COLORS = ["#c2410c", "#1d4ed8", "#7c3aed", "#0f766e", "#be185d", "#
 const CHAT_LIMIT = 500;
 
 const state = { status: null, chats: [], current: null, tab: "chats", account: "", stage: "全部", lastTranscript: "",
+                workbenchKeys: new Set(),
                 ship: { chat: "", edited: false, armed: null }, pendingImage: null, railSig: "", lastResult: "",
                 listFold: false, ctxHide: false };
 
@@ -172,14 +173,9 @@ function accountState(account, status) {
   return live ? live.state : (status.bridge.alive ? account.state : "STOPPED");
 }
 
-// 左侧账号栏：勾选了监控窗口，或服务正在运行该账号（运行中取消勾选，停止前仍显示）。
-function inRail(account, status) {
-  return account.monitored || (status.bridge.alive && (status.bridge.accounts || []).some((a) => a.key === account.account_key));
-}
-
 // “全部账号”的数量与开关开启数只算左侧账号栏里的账号；field 为 auto_reply_enabled 或 auto_ship_enabled。
 function railAuto(status, field = "auto_reply_enabled") {
-  const shown = status.accounts.filter((a) => inRail(a, status));
+  const shown = status.accounts.filter((a) => a.in_workbench);
   return { enabled_count: shown.filter((a) => a[field]).length, account_count: shown.length };
 }
 
@@ -242,10 +238,9 @@ function renderStatus(status) {
   $("runtime").replaceChildren(...rows.flatMap(([name, value]) => [h("span", { class: "k" }, name), h("span", {}, value)]));
   $("runtime").classList.toggle("hidden", rows.length === 0);
 
-  // 所选账号已被删除或不在左侧账号栏：回到“全部账号”。
-  if (state.account && !(accountOf(state.account) && inRail(accountOf(state.account), status))) selectAccount("", false);
+  updateChatAccounts(status.accounts);
   if (products.keys.length) {
-    const keys = products.keys.filter(key => accountOf(key) && inRail(accountOf(key), status));
+    const keys = products.keys.filter(key => state.workbenchKeys.has(key));
     if (keys.length !== products.keys.length) selectProductAccounts(keys);
   }
   renderRail(status);
@@ -269,7 +264,7 @@ function accountButton({ key, name, sub, level, unread, avatarUrl, extraClass, t
 
 function renderRail(status) {
   // 只显示勾选监控或正在运行的账号；按账号编号自然排序（A2 在 A10 之前），接口按字符串排序。
-  const accounts = status.accounts.filter((a) => inRail(a, status)).map((a) => ({ key: a.account_key, name: a.name, state: accountState(a, status),
+  const accounts = status.accounts.filter((a) => a.in_workbench).map((a) => ({ key: a.account_key, name: a.name, state: accountState(a, status),
     auto: a.auto_reply_enabled, unread: a.unread || 0, error: a.error || "", avatar: a.avatar_url || "" }))
     .sort((a, b) => a.key.localeCompare(b.key, "zh-CN", { numeric: true }));
   // 内容未变不重建，避免每 3 秒轮询打断悬停和滚动。
@@ -330,18 +325,44 @@ window.addEventListener("resize", updateRailHint);
 $("more-up").addEventListener("click", () => railHint.up?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
 $("more-down").addEventListener("click", () => railHint.down?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
 
+// 监控范围变化时立即清除已隐藏的会话，不能等列表轮询，也不能把搜索不到的会话误判为已隐藏。
+function updateChatAccounts(accounts) {
+  const keys = new Set(accounts.filter((a) => a.in_workbench).map((a) => a.account_key));
+  if (keys.size === state.workbenchKeys.size && [...keys].every((key) => state.workbenchKeys.has(key))) return;
+  state.workbenchKeys = keys;
+  chatRevision++;
+  if (noteTarget && !keys.has(noteTarget.account_key)) closeNote();
+  if (state.current && !keys.has(state.current.account_key)) {
+    if (picker) $("share-dialog").close();
+    closeChatMenu();
+    $("reply-text").value = "";
+    clearCurrentChat();
+  }
+  if (state.account && !keys.has(state.account)) return selectAccount("", false);
+  state.chats = state.chats.filter((chat) => keys.has(chat.account_key));
+  renderStageTabs();
+  renderChats();
+  if (state.tab === "chats") refreshChats();
+}
+
+function clearCurrentChat() {
+  state.current = null;
+  state.lastTranscript = "";
+  clearPendingImage();
+  resetShipButton();
+  state.ship = { chat: "", edited: false, armed: null };
+  showChat(null);
+}
+
 // 点击店铺：进入该账号的会话列表，筛选回到“全部”；open=false 只切换账号不跳转页面（所选账号被删除时）。
 function selectAccount(key, open = true) {
   const changed = state.account !== key;
   state.account = key;
   if (changed) {
     state.stage = "全部";
-    state.current = null;
     state.chats = [];
-    state.lastTranscript = "";
     $("chat-name").value = "";
-    clearPendingImage();
-    showChat(null);
+    clearCurrentChat();
     renderStageTabs();
     renderChats();
   }
@@ -380,8 +401,8 @@ function renderListHead() {
     $("list-title").textContent = "全部账号";
     $("list-state").textContent = `${status ? railAuto(status).account_count : 0} 个账号`;
     $("list-state").className = "state idle";
-    $("list-switch").title = "一键开启或关闭全部账号的自动回复，人工回复不受影响";
-    $("ship-switch").title = "一键开启或关闭全部账号的自动发货，只对商品资料里开了自动发货的商品生效";
+    $("list-switch").title = "一键开启或关闭左侧所有店铺的自动回复，人工回复不受影响";
+    $("ship-switch").title = "一键开启或关闭左侧所有店铺的自动发货，只对商品资料里开了自动发货的商品生效";
   }
   renderHeadSwitch($("list-auto"), account, "auto_reply_enabled");
   renderHeadSwitch($("list-ship"), account, "auto_ship_enabled");
@@ -434,15 +455,19 @@ $("account-form").addEventListener("submit", async (event) => {
     const { deleted } = await api("/api/accounts/delete", { account: key });
     $("account-dialog").close();
     // 账号的会话已一并删除：正在查看的会话属于该账号时关闭。
-    if (state.current && state.current.account_key === key) { state.current = null; showChat(null); }
+    if (state.current && state.current.account_key === key) clearCurrentChat();
     setMessage(`已删除账号 ${deleted.name}，取消未发回复 ${deleted.cancelled_replies} 条、发货 ${deleted.cancelled_shipments} 条`);
   } catch (error) { $("account-error").textContent = error.message; }
   refreshStatus();
 });
 
+let statusRevision = 0;
 async function refreshStatus() {
+  const revision = ++statusRevision;
   try {
-    state.status = await api("/api/status");
+    const status = await api("/api/status");
+    if (revision !== statusRevision) return;
+    state.status = status;
     renderStatus(state.status);
     // 账号名称取自状态：名称变化（首次加载、取得闲鱼昵称）时重绘用到名称的列表，未变不重绘以免打断操作。
     const names = JSON.stringify(state.status.accounts.map((a) => [a.account_key, a.name]));
@@ -452,6 +477,7 @@ async function refreshStatus() {
       if (state.rules) renderRules();
     }
   } catch (error) {
+    if (revision !== statusRevision) return;
     $("bridge-nav-text").textContent = "界面连接异常";
     $("bridge-nav").className = "nav bad";
     $("bridge-pill").textContent = "界面连接异常";
@@ -524,7 +550,7 @@ const flagNames = { red: "红色", orange: "橙色", yellow: "黄色", green: "�
 const flagIcon = () => $("flag-icon").content.cloneNode(true);
 const noteDialog = $("note-dialog");
 const selectedFlag = () => $("note-flags").querySelector('[aria-pressed="true"]')?.dataset.flag || "";
-let noteTarget = null, noteRevision = 0;
+let noteTarget = null, chatRevision = 0;
 
 function selectFlag(color) {
   for (const button of $("note-flags").children) {
@@ -600,7 +626,7 @@ async function saveNote(flag, note) {
     $("note-text").focus();
   }
   closeNote();
-  noteRevision++;
+  chatRevision++;
   const row = state.chats.find((c) => c.account_uid === chat.account_uid && chatKey(c) === chatKey(chat));
   if (row) {
     row.customer_flag = flag;
@@ -643,12 +669,13 @@ const chatFilter = () => new URLSearchParams({ account: state.account, name: $("
                                                limit: CHAT_LIMIT });
 
 async function refreshChats() {
+  if (!state.workbenchKeys.size) return;
   try {
-    const params = chatFilter(), revision = noteRevision;
+    const params = chatFilter(), revision = ++chatRevision;
     const { chats } = await api(`/api/chats?${params}`);
-    // 防止保存前发出的查询回包覆盖刚保存的备注。
-    if (revision !== noteRevision || chatFilter().toString() !== params.toString()) return;
-    state.chats = chats;
+    // 旧请求不能覆盖新备注，也不能在切换监控窗口后重新显示旧店铺。
+    if (revision !== chatRevision || chatFilter().toString() !== params.toString()) return;
+    state.chats = chats.filter((chat) => state.workbenchKeys.has(chat.account_key));
     if (state.current) state.current = state.chats.find((c) => chatKey(c) === chatKey(state.current)) || state.current;
     // 正在查看的会话来了新消息，直接算已读；窗口最小化或不在前台时保留未读。
     if (state.current && state.tab === "chats" && document.hasFocus()) markRead(state.current);
@@ -2444,6 +2471,7 @@ $("windows-form").addEventListener("submit", async (event) => {
   try {
     renderWindows(await api("/api/bitbrowser/selection", { profile_ids: ids }));
     $("windows-restart").classList.remove("hidden");
+    refreshStatus();
   } catch (error) { $("windows-error").textContent = error.message; }
 });
 
@@ -2916,7 +2944,6 @@ if (!token) {
   $("config-hint").classList.remove("hidden");
 } else {
   refreshStatus();
-  refreshChats();
   setInterval(exclusive(refreshStatus), 3000);
   // 规则页不自动刷新，避免打断编辑。
   setInterval(exclusive(() => (state.tab === "chats" || state.tab === "decisions" ? refreshTab() : null)), 3000);

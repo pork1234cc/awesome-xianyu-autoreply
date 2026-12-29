@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
+from goofish_bridge.monitor_selection import save_selection
 from goofish_bridge.store import Store
 from tests import test_web_api
 
@@ -70,6 +71,70 @@ def test_copy_chat_list_and_message(page):
     page.locator("#reply-text").fill("草稿")
     copy_text(page, "#reply-text", "草稿")
     assert page.locator("#reply-text").input_value() == "草稿"
+
+
+def test_hidden_shop_disappears_from_open_chat_and_stage_counts(page, web_server, tmp_path):
+    test_web_api.seed_workbench_shops(tmp_path, 2)
+    save_selection(tmp_path, ["p2"])
+    page.reload()
+    expect(page.locator(".ci")).to_have_count(2)
+    page.locator(".ci-name").filter(has_text="小王").click()
+    expect(page.locator(".bub")).to_have_text("在吗")
+    page.locator("#reply-text").fill("原店铺的回复")
+    # 在“全部账号”查看 A1 时，服务停止，A1 没有勾选。这里只刷新状态，模拟会话请求尚未返回。
+    web_server.alive = False
+    page.evaluate("refreshStatus()")
+    expect(page.locator("#transcript")).to_be_hidden()
+    expect(page.locator("#reply-form")).to_be_hidden()
+    expect(page.locator("#ctx-body")).to_be_hidden()
+    expect(page.locator(".ci-name")).to_have_text("买家2")
+    expect(page.locator("#stage-tabs .n").first).to_have_text("1")
+    page.locator(".ci-name").click()
+    expect(page.locator(".bub")).to_have_text("消息2")
+    expect(page.locator("#reply-text")).to_have_value("")
+    save_selection(tmp_path, [])
+    page.evaluate("refreshStatus()")
+    expect(page.locator(".ci")).to_have_count(0)
+    expect(page.locator("#stage-tabs .n").first).to_have_text("0")
+    expect(page.locator("#list-auto")).to_be_disabled()
+    expect(page.locator("#list-ship")).to_be_disabled()
+    save_selection(tmp_path, ["p1"])
+    page.evaluate("refreshStatus()")
+    expect(page.locator(".ci-name")).to_have_text("小王")
+
+
+def test_switching_monitored_shop_ignores_late_chat_list(page, web_server, tmp_path):
+    test_web_api.seed_workbench_shops(tmp_path, 2)
+    web_server.alive = False
+    save_selection(tmp_path, ["p1"])
+    page.reload()
+    page.locator(".acc-name").click()
+    expect(page.locator("#list-title")).to_have_text("小店")
+    page.locator(".ci-name").click()
+    expect(page.locator(".bub")).to_have_text("在吗")
+    # 刻意延后一次会话查询的返回，切换店铺后再放行。
+    page.evaluate("""async () => {
+        const original = window.fetch;
+        const ready = Promise.withResolvers(), release = Promise.withResolvers();
+        window.fetch = async (...args) => {
+            if (!String(args[0]).startsWith("/api/chats?")) return original(...args);
+            window.fetch = original;
+            const response = await original(...args);
+            ready.resolve();
+            await release.promise;
+            return response;
+        };
+        const pending = refreshChats();
+        window.finishOldQuery = () => { release.resolve(); return pending; };
+        await ready.promise;
+    }""")
+    save_selection(tmp_path, ["p2"])
+    page.evaluate("refreshStatus()")
+    expect(page.locator("#list-title")).to_have_text("全部账号")
+    expect(page.locator(".ci-name")).to_have_text("买家2")
+    page.evaluate("finishOldQuery()")
+    expect(page.locator(".ci-name")).to_have_text("买家2")
+    expect(page.locator("#transcript")).to_be_hidden()
 
 
 def test_note_save_and_delete_only_affect_right_clicked_chat(page, tmp_path):

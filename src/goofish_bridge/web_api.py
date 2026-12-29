@@ -216,6 +216,34 @@ class Api:
     def _uid(self, key):
         return self.store.account(key)["expected_uid"]
 
+    def _workbench_scope(self, account_key=None):
+        """工作台显示已勾选或仍在运行的店铺。单店请求只需检查该店的窗口绑定。"""
+        process = self.bridge_evidence(self.root)
+        running = {a["key"] for a in process.get("accounts", [])} if process.get("alive") else set()
+        try:
+            selected = set(monitor_selection.load_selection(self.root))
+        except ValueError:
+            selected = set()
+        monitored = set()
+        if selected:
+            bindings = monitor_selection.bound_profiles(self.root, account_key=account_key)
+            monitored = {key for profile, key in bindings.items() if profile in selected}
+        return process, monitored, monitored | running
+
+    def _require_chat_account(self, key):
+        """切换监控范围后，拒绝旧会话页面迟到的操作。"""
+        _, _, visible = self._workbench_scope(key)
+        if key not in visible:
+            self.store.account(key)
+            raise ValueError("店铺已不在工作台，请重新选择会话")
+
+    def _switch_scope(self, key):
+        # 设置页仍可指定某家历史店铺单独配置开关。只有批量操作才取左栏范围。
+        if key:
+            return None
+        _, _, visible = self._workbench_scope()
+        return visible
+
     def status(self, query, body):
         auto = self.config_raw.get("auto_reply") or {}
         try:
@@ -227,22 +255,21 @@ class Api:
         accounts = [dict(row) for row in self.store.db.execute(
             "SELECT account_key,name,state,error,last_activity,avatar_url FROM accounts "
             "ORDER BY account_key")]
-        unread = self.store.unread_counts(self._since())
-        # 勾选监控窗口对应的账号；勾选记录损坏时按都未勾选，界面提示重新勾选。
-        try:
-            selected = set(monitor_selection.load_selection(self.root))
-        except ValueError:
-            selected = set()
-        monitored = {key for profile, key in monitor_selection.bound_profiles(self.root).items() if profile in selected}
+        process, monitored, visible = self._workbench_scope()
+        unread = self.store.unread_counts(self._since(), allowed_keys=visible)
+        switches = {row[0] for row in self.store.db.execute(
+            "SELECT name FROM runtime_flags WHERE value='1' AND (name GLOB 'auto_reply_on:*' OR name GLOB 'auto_ship_on:*')")}
         for account in accounts:
-            account["auto_reply_enabled"] = self.store.auto_reply_enabled(account["account_key"])
-            account["auto_ship_enabled"] = self.store.auto_ship_enabled(account["account_key"])
-            account["unread"] = unread.get(account["account_key"], 0)
-            account["monitored"] = account["account_key"] in monitored
+            key = account["account_key"]
+            account["auto_reply_enabled"] = f"auto_reply_on:{key}" in switches
+            account["auto_ship_enabled"] = f"auto_ship_on:{key}" in switches
+            account["unread"] = unread.get(key, 0)
+            account["monitored"] = key in monitored
+            account["in_workbench"] = key in visible
+        shown = [a for a in accounts if a["in_workbench"]]
         queue = dict(self.store.db.execute(
             "SELECT state,count(*) FROM reply_tasks WHERE state IN ('QUEUED','DISPATCHING','UNKNOWN','FAILED') "
             "GROUP BY state").fetchall())
-        process = self.bridge_evidence(self.root)
         return {"bridge": {key: process.get(key) for key in ("alive", "heartbeat_fresh", "phase", "feishu_online")}
                 | {"accounts": process.get("accounts", [])},
                 "accounts": accounts, "queue": queue, "control": self.control.snapshot(),
@@ -251,8 +278,8 @@ class Api:
                                "manual_pause_minutes": auto.get("manual_pause_minutes", 30),
                                "pause_forever": PAUSE_FOREVER,
                                "human_wait_seconds": auto.get("human_wait_seconds", HUMAN_WAIT_SECONDS),
-                               "enabled_count": sum(a["auto_reply_enabled"] for a in accounts),
-                               "account_count": len(accounts)},
+                               "enabled_count": sum(a["auto_reply_enabled"] for a in shown),
+                               "account_count": len(shown)},
                 "ai": ai_info, "now": time.time()}
 
     def bridge(self, query, body):
@@ -262,21 +289,29 @@ class Api:
 
     def chats(self, query, body):
         """name 按买家昵称筛选。"""
-        return {"chats": self.store.list_chats(query.get("account", ""), int(query.get("limit", 100)),
-                                               query.get("name", "").strip()[:50], self._since())}
+        key = query.get("account", "")
+        _, _, visible = self._workbench_scope(key or None)
+        return {"chats": self.store.list_chats(key, int(query.get("limit", 100)),
+                                               query.get("name", "").strip()[:50], self._since(), allowed_keys=visible)}
 
     def transcript(self, query, body):
+        _, _, visible = self._workbench_scope(query["account"])
+        if query["account"] not in visible:
+            return {"messages": []}
         return {"messages": self.store.chat_transcript(query["account"], query["cid"], query["customer"])}
 
     def reply(self, query, body):
+        self._require_chat_account(body["account"])
         ttl = reply_ttl(self.config_raw)
         task = self.store.enqueue_local_reply(body["account"], body["cid"], body["customer"], body["text"], ttl=ttl)
         return {"task_id": task["task_id"]}
 
     def share_items(self, query, body):
+        self._require_chat_account(query["account"])
         return {"items": self.store.share_items(query["account"])}
 
     def reply_item(self, query, body):
+        self._require_chat_account(body["account"])
         task = self.store.enqueue_item_reply(body["account"], body["cid"], body["customer"], body["item_id"],
                                              ttl=reply_ttl(self.config_raw))
         return {"task_id": task["task_id"]}
@@ -288,6 +323,7 @@ class Api:
 
     def reply_image(self, query, body):
         """本地界面图片回复：body 为图片原始字节（已在请求层限制大小和类型），按实际内容校验后暂存并入队。"""
+        self._require_chat_account(query["account"])
         ttl = reply_ttl(self.config_raw)
         ref = media.save_outgoing_image(self.root, body)
         task = self.store.enqueue_image_reply(query["account"], query["cid"], query["customer"], "local", ref, ttl=ttl)
@@ -307,6 +343,7 @@ class Api:
 
     def pause(self, query, body):
         """限时暂停本会话自动回复；forever 为关闭本会话自动回复，直到 /api/resume 打开。"""
+        self._require_chat_account(body["account"])
         if _flag(body.get("forever")):
             self.store.pause_chat(body["account"], self._uid(body["account"]), body["cid"], "本地界面关闭本会话自动回复",
                                   forever=True)
@@ -319,10 +356,12 @@ class Api:
         return {}
 
     def read_chat(self, query, body):
+        self._require_chat_account(body["account"])
         self.store.mark_chat_read(body["account"], self._uid(body["account"]), body["cid"])
         return {}
 
     def save_customer_note(self, query, body):
+        self._require_chat_account(body["account"])
         self.store.save_customer_note(body["account"], body["account_uid"], body["cid"], body["customer"],
                                       body["flag"], body["note"])
         return {}
@@ -336,6 +375,7 @@ class Api:
         未知时省略。first_seen_at 为本机首次识别单号的时间。default_order_id 为空时不自动选单。
         role 为本账号在会话里的身份，买家时界面不显示发货。"""
         key, cid = query["account"], query["cid"]
+        self._require_chat_account(key)
         uid = self._uid(key)
         options = self.store.order_options(key, uid, cid)
         orders = options["orders"]
@@ -351,6 +391,7 @@ class Api:
 
     def ship(self, query, body):
         """本人手动提交“无需物流”发货；由消息桥对应账号进程执行，界面轮询结果。"""
+        self._require_chat_account(body["account"])
         order_id = str(body["order_id"]).strip()
         return {"shipment": self.store.request_shipment(body["account"], body["cid"], order_id,
                                                         str(body.get("trade_text") or ""))}
@@ -402,16 +443,18 @@ class Api:
             self.item_sync_lock.release()
 
     def resume(self, query, body):
+        self._require_chat_account(body["account"])
         self.store.resume_chat(body["account"], self._uid(body["account"]), body["cid"])
         return {}
 
     def auto_reply_switch(self, query, body):
-        """account 为空表示一键开启或关闭全部账号。
+        """account 为空表示一键开启或关闭工作台内全部账号。
 
         自动回复与飞书只开一种（在家自动回复、外出用飞书）：开启自动回复时关闭飞书，消息桥重启后断开。
         先改自动回复，账号不存在时报错且不改动飞书。"""
         enabled = _flag(body["enabled"])
-        self.store.set_auto_reply_enabled(body.get("account", ""), enabled)
+        key = body.get("account", "")
+        self.store.set_auto_reply_enabled(key, enabled, allowed_keys=self._switch_scope(key))
         feishu_disabled = enabled and feishu_enabled(self.config_raw)
         if feishu_disabled:
             local_settings.write_env(self.root, {FEISHU_ENABLED_ENV: "false"})
@@ -419,8 +462,9 @@ class Api:
         return {"feishu_disabled": feishu_disabled}
 
     def auto_ship_switch(self, query, body):
-        """自动发货总开关；account 为空表示全部账号。只对商品资料里开了自动发货的商品生效。"""
-        self.store.set_auto_ship_enabled(body.get("account", ""), _flag(body["enabled"]))
+        """自动发货总开关，account 为空只操作工作台内的账号。"""
+        key = body.get("account", "")
+        self.store.set_auto_ship_enabled(key, _flag(body["enabled"]), allowed_keys=self._switch_scope(key))
         return {}
 
     def delete_account(self, query, body):

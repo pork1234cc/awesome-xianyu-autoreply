@@ -1712,7 +1712,7 @@ class Store:
                                 (key, uid, cid, bargain_round, now))
         return tasks
 
-    def list_chats(self, account_key="", limit=100, name="", since=0):
+    def list_chats(self, account_key="", limit=100, name="", since=0, *, allowed_keys=None):
         """各会话最近一条可信买家消息，附带账号名、接管截止时间、会话商品和最近一次自动回复决策。
 
         last_text/last_at：会话最新一条消息，不分买家卖家；我方消息（本程序发送成功的回复、闲鱼 App 回复与补拉的
@@ -1720,7 +1720,7 @@ class Store:
         unread：待回复（_awaiting_reply）——打开会话（mark_chat_read）后又收到非系统提示的买家消息，且我方还没有
         成功回复；待回复会话排在最前。
         since：只返回最近一条买家消息不早于该时间的会话；name：按买家昵称模糊匹配。
-        只列未删除账号；account_key 为空时列全部账号。
+        只列未删除账号；单店筛选也受 allowed_keys 限制。None 表示不限制，空集合不返回任何会话。
         customer_name：闲鱼系统卡片以买家 UID 推送、发送人名称是卡片标题（如“快给ta一个评价吧～”），补拉的消息
         偶见通用标题“你有一条新消息”（GENERIC_NICKNAMES）。非卡片消息中依次优先：非通用标题、买家手打消息、
         实时推送（补拉的名称只作兜底）、最近收到；没有非卡片消息时用最近一条消息的名称。
@@ -1729,15 +1729,21 @@ class Store:
         显示，纯通知会话（如“工作台通知”，2026-11-23 正式库无商品、无手打消息）不显示；买家会话从未出现过
         可识别的订单卡片时记为“待下单”（只咨询、未拍下，与闲鱼 App 会话筛选一致）。"""
         pattern = "%" + name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        key = account_key
+        keys = self.active_account_keys() if allowed_keys is None else allowed_keys
+        if account_key:
+            keys = [account_key] if account_key in keys else []
+        if not keys:
+            return []
         rows = self.db.execute(f"""
-          WITH stages AS (
+          WITH visible AS (
+            SELECT account_key,expected_uid FROM accounts WHERE account_key IN (SELECT value FROM json_each(?))),
+          stages AS (
             SELECT account_key, account_uid, cid, order_stage(text) AS stage, {_buyer_at()} AS at, rowid AS rid
               FROM inbox_messages
-              WHERE parse_state='OK' AND (message_type='card' OR is_notice(text)) AND (?='' OR account_key=?)
+              WHERE parse_state='OK' AND (message_type='card' OR is_notice(text)) AND (account_key,account_uid) IN visible
             UNION ALL
             SELECT account_key, account_uid, cid, '已发货', finished_at, rowid FROM shipments
-              WHERE state='DONE' AND cid!='' AND (?='' OR account_key=?)),
+              WHERE state='DONE' AND cid!='' AND (account_key,account_uid) IN visible),
           latest_stage AS (
             SELECT account_key, account_uid, cid, stage, ROW_NUMBER() OVER (
                 PARTITION BY account_key,account_uid,cid ORDER BY at DESC, rid DESC) AS rank
@@ -1749,17 +1755,17 @@ class Store:
                      ORDER BY generic, typed DESC, offline, received_at DESC, rid DESC) AS rank
               FROM (SELECT *, rowid AS rid, NOT is_notice(text) AS typed,
                            customer_name IN (SELECT value FROM json_each(?)) AS generic FROM inbox_messages
-                WHERE parse_state='OK' AND message_type!='card' AND (?='' OR account_key=?))),
+                WHERE parse_state='OK' AND message_type!='card' AND (account_key,account_uid) IN visible)),
           latest AS (
             SELECT i.*, ROW_NUMBER() OVER (PARTITION BY account_key,account_uid,cid,customer_uid
                                            ORDER BY {_buyer_at("i")} DESC, received_at DESC, rowid DESC) AS rank
-              FROM inbox_messages i WHERE parse_state='OK' AND (?='' OR account_key=?)),
+              FROM inbox_messages i WHERE parse_state='OK' AND (account_key,account_uid) IN visible),
           own AS (
             SELECT account_key, account_uid, cid, customer_uid, text, created_at AS at, rowid AS rid FROM reply_tasks
-              WHERE state='SERVER_ACCEPTED' AND (?='' OR account_key=?)
+              WHERE state='SERVER_ACCEPTED' AND (account_key,account_uid) IN visible
             UNION ALL
             SELECT account_key, account_uid, cid, NULL, text, created_at, -rowid FROM app_replies
-              WHERE (?='' OR account_key=?)),
+              WHERE (account_key,account_uid) IN visible),
           own_latest AS (
             SELECT l.id AS inbox_id, o.text, o.at, ROW_NUMBER() OVER (
                 PARTITION BY l.id ORDER BY o.at DESC, o.rid DESC) AS rank
@@ -1797,21 +1803,25 @@ class Store:
           WHERE m.rank=1 AND m.received_at>=?
             AND (?='' OR COALESCE(b.customer_name, m.customer_name) LIKE ? ESCAPE '\\')
           ORDER BY unread DESC, last_at DESC LIMIT ?""",
-                               (key, key, key, key, json.dumps(GENERIC_NICKNAMES, ensure_ascii=False), key, key,
-                                key, key, key, key, key, key, since, name, pattern, limit)).fetchall()
+                               (json.dumps(list(keys)), json.dumps(GENERIC_NICKNAMES, ensure_ascii=False),
+                                since, name, pattern, limit)).fetchall()
         return [dict(row) for row in rows]
 
-    def unread_counts(self, since=0):
+    def unread_counts(self, since=0, *, allowed_keys=None):
         """各未删除账号的待回复会话数（只含有待回复的账号），供界面账号栏角标；口径与时间范围同 list_chats。"""
+        keys = self.active_account_keys() if allowed_keys is None else allowed_keys
+        if not keys:
+            return {}
         rows = self.db.execute(f"""
           WITH latest AS (
             SELECT account_key, account_uid, cid, customer_uid, MAX(received_at) AS last_at
-              FROM inbox_messages WHERE parse_state='OK' GROUP BY account_key, account_uid, cid, customer_uid)
+              FROM inbox_messages WHERE parse_state='OK' AND account_key IN (SELECT value FROM json_each(?))
+              GROUP BY account_key, account_uid, cid, customer_uid)
           SELECT l.account_key, count(*) FROM latest l
-          JOIN accounts a ON a.account_key=l.account_key
+          JOIN accounts a ON a.account_key=l.account_key AND a.expected_uid=l.account_uid
           LEFT JOIN chat_state s ON s.account_key=l.account_key AND s.account_uid=l.account_uid AND s.cid=l.cid
           WHERE l.last_at>=? AND {_awaiting_reply("l")}
-          GROUP BY l.account_key""", (since,)).fetchall()
+          GROUP BY l.account_key""", (json.dumps(list(keys)), since)).fetchall()
         return dict(rows)
 
     def chat_transcript(self, key, cid, customer_uid, limit=200):
@@ -1928,8 +1938,14 @@ class Store:
             self._manual_locked(key, uid, cid, "本地界面人工回复", now)
         return self.task(task)
 
-    def _set_account_switch(self, prefix, account_key, enabled, now):
+    def _set_account_switch(self, prefix, account_key, enabled, now, allowed_keys):
+        if not isinstance(account_key, str):
+            raise ValueError("账号格式错误")
         keys = [self.account(account_key)["account_key"]] if account_key else self.active_account_keys()
+        if allowed_keys is not None:
+            keys = [key for key in keys if key in allowed_keys]
+            if not keys:
+                raise ValueError("当前没有可操作的店铺，请核对监控窗口")
         now = time.time() if now is None else now
         with self.db:
             self.db.executemany("""INSERT INTO runtime_flags(name,value,updated_at) VALUES(?,?,?)
@@ -1940,18 +1956,18 @@ class Store:
         row = self.db.execute("SELECT value FROM runtime_flags WHERE name=?", (f"{prefix}:{account_key}",)).fetchone()
         return bool(row and row[0] == "1")
 
-    def set_auto_reply_enabled(self, account_key, enabled, now=None):
-        """按账号开启或关闭自动回复，账号编号为空表示当前全部账号；默认关闭，之后新增的账号同样默认关闭。
+    def set_auto_reply_enabled(self, account_key, enabled, now=None, *, allowed_keys=None):
+        """按账号开启或关闭自动回复，账号编号为空表示允许范围内全部账号；默认关闭，之后新增的账号同样默认关闭。
 
         桌面界面写入，调度器每次决策前读取，无需重启。旧版的 auto_reply_paused:* 标记不再读取。"""
-        self._set_account_switch("auto_reply_on", account_key, enabled, now)
+        self._set_account_switch("auto_reply_on", account_key, enabled, now, allowed_keys)
 
     def auto_reply_enabled(self, account_key):
         return self._account_switch("auto_reply_on", account_key)
 
-    def set_auto_ship_enabled(self, account_key, enabled, now=None):
-        """按账号开启或关闭自动发货（总开关），账号编号为空表示当前全部账号；默认关闭。"""
-        self._set_account_switch("auto_ship_on", account_key, enabled, now)
+    def set_auto_ship_enabled(self, account_key, enabled, now=None, *, allowed_keys=None):
+        """按账号开启或关闭自动发货（总开关），账号编号为空表示允许范围内全部账号；默认关闭。"""
+        self._set_account_switch("auto_ship_on", account_key, enabled, now, allowed_keys)
 
     def auto_ship_enabled(self, account_key):
         return self._account_switch("auto_ship_on", account_key)

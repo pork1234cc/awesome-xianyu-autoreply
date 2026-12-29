@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 from goofish_bridge.bitbrowser_cookie import BitBrowserClient, BitBrowserError, plain_failure
-from goofish_bridge.config import bitbrowser_api_url
+from goofish_bridge.config import AccountPaths, bitbrowser_api_url
 from goofish_bridge.lifecycle import atomic_json
 
 SELECTION_FILE = Path("monitored_profiles.json")
@@ -50,10 +50,12 @@ def save_selection(root: Path, profile_ids) -> list[str]:
     return ids
 
 
-def bound_profiles(root: Path) -> dict[str, str]:
+def bound_profiles(root: Path, *, account_key=None) -> dict[str, str]:
     """窗口 ID → 本地账号编号，读取同步写入的 accounts/A*/account.json。"""
     result = {}
-    for metadata in sorted((root / "accounts").glob("A*/account.json")):
+    files = (sorted((root / "accounts").glob("A*/account.json")) if account_key is None
+             else [AccountPaths(root, account_key).file("account.json")])
+    for metadata in files:
         try:
             data = json.loads(metadata.read_text(encoding="utf-8"))
         except (ValueError, OSError):

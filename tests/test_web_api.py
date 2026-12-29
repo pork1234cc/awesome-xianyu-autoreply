@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from goofish_bridge import __version__, ai_client, ai_providers, web_api
+from goofish_bridge import __version__, ai_client, ai_providers, monitor_selection, web_api
 from goofish_bridge.store import Store
 from goofish_bridge.web_api import Api, BridgeControl, make_handler, serve
 
@@ -1673,6 +1673,92 @@ def test_status_marks_accounts_of_selected_windows(server, tmp_path):
     # 勾选记录损坏时按都未勾选。
     (tmp_path / "monitored_profiles.json").write_text("坏", encoding="utf-8")
     assert not any(a["monitored"] for a in server.get("/api/status").json()["accounts"])
+
+
+def seed_workbench_shops(root, count):
+    """各店使用相同会话和买家标识，旧店的消息较新，便于检查筛选是否先于条数限制。"""
+    seed = Store(root / "bridge.sqlite")
+    try:
+        now = time.time()
+        # 旧店消息比新店靠前，所有模拟消息都在启用未读统计之后。
+        with seed.db:
+            seed.db.execute("UPDATE runtime_flags SET value=? WHERE name='unread_since'", (str(now - 60),))
+        for number in range(1, count + 1):
+            key, uid = f"A{number}", f"uid-{number}"
+            folder = root / "accounts" / key
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "account.json").write_text(json.dumps(
+                {"key": key, "bitbrowser_profile_id": f"p{number}"}), encoding="utf-8")
+            if number == 1:
+                continue  # 测试服务已建好 A1 的会话。
+            seed.bind_account(key, uid, f"店铺{number}")
+            seed.ingest(dict(account_key=key, account_uid=uid, source_message_id="m1", customer_uid="buyer",
+                             cid="chat", text=f"消息{number}", source_time=now - number, received_at=now - number,
+                             parse_state="OK", message_type="text", customer_name=f"买家{number}"))
+    finally:
+        seed.close()
+
+
+def test_workbench_changes_six_shops_to_three_before_filtering_and_limiting(server, tmp_path):
+    seed_workbench_shops(tmp_path, 9)
+    server.alive = False
+
+    def keys(**params):
+        return [c["account_key"] for c in server.get("/api/chats", params=params).json()["chats"]]
+
+    first = [f"p{i}" for i in range(1, 7)]
+    monitor_selection.save_selection(tmp_path, first)
+    assert keys() == [f"A{i}" for i in range(1, 7)]
+    monitor_selection.save_selection(tmp_path, ["p7", "p8", "p9"])
+    assert keys(limit=2) == ["A7", "A8"]
+    assert keys(name="买家") == ["A7", "A8", "A9"]
+    assert keys(account="A2") == [] and keys(account="A8") == ["A8"]
+    assert keys(name="小王") == []
+    status = server.get("/api/status").json()
+    assert len(status["accounts"]) == 9
+    assert status["auto_reply"]["account_count"] == 3
+    assert [a["account_key"] for a in status["accounts"] if a["unread"]] == ["A7", "A8", "A9"]
+    target = {"account": "A1", "cid": "chat", "customer": "buyer"}
+    assert server.get("/api/transcript", params=target).json()["messages"] == []
+    assert server.get("/api/orders", params=target).status_code == 400
+    assert server.post("/api/reply", {**target, "text": "旧窗口残留回复"}).status_code == 400
+    assert server.post("/api/ship", {**target, "order_id": "12345"}).status_code == 400
+    assert server.post("/api/chats/read", target).status_code == 400
+    monitor_selection.save_selection(tmp_path, first)
+    assert server.get("/api/transcript", params=target).json()["messages"][0]["text"] == "在吗"
+    assert server.get("/api/status").json()["accounts"][0]["unread"] == 1
+
+
+@pytest.mark.parametrize(("path", "field"), [("auto-reply", "auto_reply_enabled"), ("auto-ship", "auto_ship_enabled")])
+def test_workbench_switches_only_change_selected_or_still_running_shops(server, tmp_path, path, field):
+    seed_workbench_shops(tmp_path, 3)
+    monitor_selection.save_selection(tmp_path, ["p2"])
+
+    def enabled():
+        return [a["account_key"] for a in server.get("/api/status").json()["accounts"] if a[field]]
+
+    # A1 取消勾选后仍在运行，A2 已勾选但尚未启动，A3 仅保留历史数据。
+    assert server.post(f"/api/{path}", {"enabled": True}).json()["ok"]
+    assert enabled() == ["A1", "A2"]
+    # 明确指定单店时保留设置页的管理能力，随后关闭全部也不影响它。
+    assert server.post(f"/api/{path}", {"account": "A3", "enabled": True}).json()["ok"]
+    server.alive = False
+    assert server.post(f"/api/{path}", {"enabled": False}).json()["ok"]
+    assert enabled() == ["A1", "A3"]
+    assert server.get("/api/status").json()["auto_reply"]["enabled_count"] == 0
+    monitor_selection.save_selection(tmp_path, [])
+    assert server.post(f"/api/{path}", {"enabled": False}).status_code == 400
+    assert enabled() == ["A1", "A3"]
+
+
+def test_empty_or_broken_selection_never_falls_back_to_history(server, tmp_path):
+    server.alive = False
+    for content in ('{"profile_ids":[]}', '坏数据'):
+        (tmp_path / "monitored_profiles.json").write_text(content, encoding="utf-8")
+        assert server.get("/api/chats").json()["chats"] == []
+        assert server.get("/api/status").json()["auto_reply"]["account_count"] == 0
+        assert server.post("/api/auto-reply", {"enabled": True}).status_code == 400
+        assert server.get("/api/status").json()["feishu"]["enabled"] is True
 
 
 def test_reconnect_account_requires_running_monitored_account(server, tmp_path):
