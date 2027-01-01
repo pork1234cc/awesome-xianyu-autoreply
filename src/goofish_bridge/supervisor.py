@@ -93,6 +93,8 @@ def handle_worker_event(store, event, channels, test_customer=None):
         if task["account_key"] != key or task["account_uid"] != uid:
             raise IdentityConflictError("结果事件不属于该账号任务")
         store.finish_reply(payload["task_id"], payload["state"], payload["message_id"], payload["error"])
+    elif kind == "buyer_reads":
+        store.record_buyer_reads(key, uid, payload)
     elif kind == "takeover":
         if payload.get("source_message_id") and isinstance(payload.get("text"), str):
             store.record_app_reply(key, uid, payload["cid"], payload["source_message_id"], payload["text"])

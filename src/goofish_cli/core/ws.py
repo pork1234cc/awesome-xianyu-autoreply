@@ -178,6 +178,9 @@ def extract_push_messages(msg: dict[str, Any]) -> list[dict[str, Any]]:
         data = item.get("data")
         decoded = data if isinstance(data, dict) else _decode_one(data)
         if isinstance(decoded, dict):
+            # 保留外层事件类型，区分阅读者本人同步（40102）与发送者收到的回执（40103）。
+            if "objectType" in item:
+                decoded = {**decoded, "objectType": item["objectType"]}
             out.append(decoded)
     return out
 
@@ -247,7 +250,7 @@ def extract_meta_event(decoded: dict[str, Any]) -> dict[str, Any] | None:
     """识别 /s/sync 平结构里的元事件：new_msg 通知 / read receipt。
 
     new_msg 通知（无正文）：{"1":"cid@goofish","2":1,"3":"msgId","4":"ts"}
-    read receipt：         {"1":[msgIds],"2":2,"3":"cid@goofish","4":1,"5":"ts"}
+    阅读者自己的已读同步：{"1":[msgIds],"2":2,"3":"cid@goofish","4":1,"5":"ts"}
 
     没识别出来返回 None；调用方再尝试 extract_incoming_text。
     """
@@ -255,7 +258,7 @@ def extract_meta_event(decoded: dict[str, Any]) -> dict[str, Any] | None:
         return None
     one, two, three = decoded.get("1"), decoded.get("2"), decoded.get("3")
 
-    # read receipt
+    # 兼容原有诊断事件，字段 4 是会话类型，不能用于判断对方是否已读。
     if isinstance(one, list) and two == 2 and isinstance(three, str) and three.endswith("@goofish"):
         return {
             "event": "read",

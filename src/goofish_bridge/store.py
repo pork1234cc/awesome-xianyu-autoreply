@@ -211,6 +211,12 @@ class Store:
           PRIMARY KEY(account_key,account_uid,source_message_id)
         );
         CREATE INDEX IF NOT EXISTS app_replies_chat ON app_replies(account_key,account_uid,cid,created_at);
+        -- 回执可能先于发送确认或 App 消息到达，独立保存，不改回复任务的终态。
+        CREATE TABLE IF NOT EXISTS buyer_reads (
+          account_key TEXT NOT NULL REFERENCES accounts(account_key) ON DELETE CASCADE,
+          account_uid TEXT NOT NULL, cid TEXT NOT NULL, message_id TEXT NOT NULL, received_at REAL NOT NULL,
+          PRIMARY KEY(account_key,account_uid,cid,message_id)
+        ) WITHOUT ROWID;
         -- 主循环每 50ms 轮询任务和飞书投递队列，长期运行后避免全表扫描。
         CREATE INDEX IF NOT EXISTS reply_tasks_due ON reply_tasks(state,expires_at);
         CREATE INDEX IF NOT EXISTS reply_tasks_account ON reply_tasks(account_key,state);
@@ -1166,6 +1172,14 @@ class Store:
         with self.db:
             self._manual_locked(key, uid, cid, reason, time.time() if now is None else now)
 
+    def record_buyer_reads(self, key, uid, reads):
+        """只记首次收到的已读证据。历史重叠和推送重放不能刷新会话时间或回退状态。"""
+        now = time.time()
+        with self.db:
+            self.db.executemany("""INSERT INTO buyer_reads(account_key,account_uid,cid,message_id,received_at)
+              VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                                ((key, uid, cid, mid, now) for cid, mid in reads))
+
     def record_app_reply(self, key, uid, cid, source_message_id, text, now=None):
         """本人在闲鱼 App 发的回复：标记人工优先，并保存正文供界面聊天记录和 AI 上下文使用；按源消息 ID 去重。
 
@@ -1835,16 +1849,21 @@ class Store:
           SELECT 'buyer' AS role, CASE WHEN i.message_type='card' THEN strip_markup(i.text) ELSE i.text END AS text,
                  {_buyer_at("i")} AS at, i.message_type, '' AS source, '' AS state,
                  '' AS error, COALESCE(l.decision,'') AS decision, COALESCE(l.detail,'') AS detail,
-                 i.image_url, '' AS image_source, '' AS image_ref, i.item_card
+                 i.image_url, '' AS image_source, '' AS image_ref, i.item_card, 0 AS buyer_read
             FROM inbox_messages i LEFT JOIN auto_reply_log l ON l.inbox_message_id=i.id
             WHERE i.account_key=? AND i.account_uid=? AND i.cid=? AND i.customer_uid=? AND i.parse_state='OK'
           UNION ALL
-          SELECT 'seller', text, created_at, message_type, source, state, error, '', '', '', image_source, image_ref, item_card
-            FROM reply_tasks WHERE account_key=? AND account_uid=? AND cid=? AND customer_uid=?
+          SELECT 'seller', text, created_at, message_type, source, state, error, '', '', '', image_source, image_ref, item_card,
+                 t.state='SERVER_ACCEPTED' AND r.message_id IS NOT NULL
+            FROM reply_tasks t LEFT JOIN buyer_reads r ON r.account_key=t.account_key AND r.account_uid=t.account_uid
+              AND r.cid=t.cid AND r.message_id=t.server_message_id
+            WHERE t.account_key=? AND t.account_uid=? AND t.cid=? AND t.customer_uid=?
           UNION ALL
           SELECT 'seller', text, created_at, CASE WHEN item_card<>'' THEN 'item' WHEN image_url<>'' THEN 'image'
-                 ELSE 'text' END, 'app', '', '', '', '', image_url, '', '', item_card
-            FROM app_replies a WHERE account_key=? AND account_uid=? AND cid=?
+                 ELSE 'text' END, 'app', '', '', '', '', image_url, '', '', item_card, r.message_id IS NOT NULL
+            FROM app_replies a LEFT JOIN buyer_reads r ON r.account_key=a.account_key AND r.account_uid=a.account_uid
+              AND r.cid=a.cid AND r.message_id=a.source_message_id
+            WHERE a.account_key=? AND a.account_uid=? AND a.cid=?
               -- 历史或回推可能先于发送确认到达，确认后同一服务端消息仅显示发送任务。
               AND NOT EXISTS (SELECT 1 FROM reply_tasks t WHERE t.account_key=a.account_key
                 AND t.account_uid=a.account_uid AND t.server_message_id=a.source_message_id
@@ -1853,6 +1872,7 @@ class Store:
         messages = [dict(row) for row in rows[-limit:]] if limit > 0 else []
         cards = []
         for message in messages:
+            message["buyer_read"] = bool(message["buyer_read"])
             snapshot = message.pop("item_card")
             if snapshot:
                 message["item_card"] = json.loads(snapshot)
@@ -2043,6 +2063,7 @@ class Store:
               UNION ALL SELECT account_key,account_uid,cid,created_at,'m',state IN ('QUEUED','DISPATCHING')
                 FROM reply_tasks
               UNION ALL SELECT account_key,account_uid,cid,created_at,'m',0 FROM app_replies
+              UNION ALL SELECT account_key,account_uid,cid,received_at,'o',0 FROM buyer_reads
               UNION ALL SELECT account_key,account_uid,cid,requested_at,'o',state IN ('QUEUED','DISPATCHING')
                 FROM shipments WHERE cid!=''
               UNION ALL SELECT account_key,account_uid,cid,updated_at,'o',0 FROM chat_state
@@ -2072,7 +2093,7 @@ class Store:
                      OR card_key IN (SELECT card_key FROM feishu_cards WHERE {in_batch})"""))
                 deleted("auto_reply_log", self.db.execute(f"""DELETE FROM auto_reply_log
                   WHERE inbox_message_id IN (SELECT id FROM inbox_messages WHERE {in_batch})"""))
-                for table in ("inbox_messages", "reply_tasks", "app_replies", "feishu_cards", "shipments",
+                for table in ("inbox_messages", "reply_tasks", "app_replies", "buyer_reads", "feishu_cards", "shipments",
                               "chat_state", "sync_state", "default_reply_records", "chat_orders"):
                     deleted(table, self.db.execute(f"DELETE FROM {table} WHERE {in_batch}"))
         with self.db:

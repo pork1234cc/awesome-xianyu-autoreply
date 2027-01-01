@@ -970,6 +970,16 @@ window.addEventListener("resize", () => {
   if (noteDialog.open) positionMenu({ clientX: noteDialog.offsetLeft, clientY: noteDialog.offsetTop }, noteDialog);
 });
 
+function messageStatus(m) {
+  if (m.role === "buyer") return decisionText(m.decision, m.detail);
+  const app = m.source === "app";
+  const source = app ? "闲鱼 App 人工回复" : label("source", m.source);
+  if (m.buyer_read && (app || m.state === "SERVER_ACCEPTED")) {
+    return [source, " · ", h("span", { class: "buyer-read" }, "已读")];
+  }
+  return app ? source : `${source} · ${label("task", m.state)}${m.error ? ` · ${m.error}` : ""}`;
+}
+
 async function refreshTranscript() {
   const chat = state.current;
   showChat(chat);
@@ -993,10 +1003,8 @@ async function refreshTranscript() {
       return h("div", { class: `bubble ${sys ? "sys" : m.role}` },
         h("div", { class: "bcol" },
           h("div", { class: "bub" }, messageBody(m, chat)),
-          h("div", { class: m.item_card && m.state === "FAILED" ? "meta send-error" : "meta" }, fmtTime(m.at), " ",
-            m.role === "buyer" ? decisionText(m.decision, m.detail)
-              : m.source === "app" ? "闲鱼 App 人工回复"
-                : `${label("source", m.source)} · ${label("task", m.state)}${m.error ? ` · ${m.error}` : ""}`)));
+          h("div", { class: m.item_card && m.state === "FAILED" ? "meta send-error" : "meta" },
+            fmtTime(m.at), " ", messageStatus(m))));
     }));
     if (atBottom) box.scrollTop = box.scrollHeight;
   } catch (error) { setMessage(error.message, true); }

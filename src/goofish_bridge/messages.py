@@ -483,6 +483,33 @@ def _event(key, uid, cid, customer, source, source_time, text, nickname, kind, o
                 parse_state="OK" if valid else "ERROR", offline=offline)
 
 
+def _all_read(receivers, unread):
+    """只采信明确的接收人数和未读人数，缺字段、布尔值、空接收列表都不算。"""
+    return type(receivers) is int and receivers > 0 and type(unread) is int and unread == 0
+
+
+def sender_read_receipts(raw):
+    """闲鱼 40103 发送者回执，单条和批量都按单聊会话及服务端消息编号匹配。"""
+    events = raw.get("events", raw.get("1"))
+    if not isinstance(events, list):
+        events = [raw]
+    reads = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        mid = event.get("messageId", event.get("1"))
+        kind = event.get("conversationType", event.get("5"))
+        if (type(kind) is not int or kind != 1 or not isinstance(mid, str) or not mid or mid != mid.strip()
+                or not _all_read(event.get("receiverCount", event.get("2")), event.get("unreadCount", event.get("3")))):
+            continue
+        try:
+            cid = normalize_id(event.get("cid", event.get("4")))
+        except ValueError:
+            continue
+        reads.append((cid, mid))
+    return reads
+
+
 def from_push(decoded, key, uid):
     one = decoded.get("1")
     if not isinstance(one, dict) or not isinstance(one.get("10"), dict):
@@ -550,6 +577,12 @@ def from_history(model, key, uid, offline=True):
     event = _event(key, uid, message.get("cid", ""), ext.get("senderUserId", ""),
                    message.get("messageId"), message.get("createAt"), text,
                    ext.get("reminderTitle", ""), kind, offline)
+    # 外层 readStatus 只描述当前账号。卖家发出的消息要看内层接收者计数。
+    if (event["parse_state"] == "OK" and event["customer_uid"] == uid
+            and model.get("msgStatus", 1) == 1 and message.get("displayStyle", 1) == 1
+            and message.get("msgReadStatusSetting", 1) == 1 and not message.get("msgReadStatusDowngrade")
+            and _all_read(message.get("receiverCount"), message.get("unreadCount"))):
+        event["buyer_read"] = True
     if isinstance(payload, dict) and event["parse_state"] == "OK":
         card = _native_item(payload)
         if card:

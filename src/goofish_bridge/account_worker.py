@@ -48,6 +48,7 @@ from goofish_bridge.messages import (
     item_card_payload,
     profile_avatar,
     profile_nickname,
+    sender_read_receipts,
     session_item,
     session_order,
 )
@@ -242,6 +243,15 @@ class Worker:
     async def decoded(self, raw):
         # 每条推送记一行分类与标识（不记正文），用于排查“在线却收不到消息”。
         log = logging.getLogger("goofish_bridge")
+        if raw.get("objectType") in (40103, "40103"):
+            reads = sender_read_receipts(raw)
+            log.info("账号 %s 推送：发送者回执，确认已读 %s 条", self.key, len(reads))
+            if reads:
+                await self.emit("buyer_reads", reads, durable=True)
+            return
+        if raw.get("objectType") in (40102, "40102"):
+            log.info("账号 %s 推送：本人已读同步", self.key)
+            return
         event = from_push(raw, self.key, self.uid)
         if event:
             log.info("账号 %s 推送：消息 cid=%s 消息ID=%s 本人=%s 解析=%s 类型=%s", self.key, event.get("cid"),
@@ -339,6 +349,7 @@ class Worker:
                         reason = "历史正文结构未知"
                         break
                     oldest = time.time()
+                    reads = []
                     for model in reversed(models):
                         event = from_history(model, self.key, self.uid)
                         wanted = (event["cid"] == cid and event["parse_state"] == "OK"
@@ -349,9 +360,14 @@ class Worker:
                             oldest = min(oldest, event["source_time"])
                             if event["cid"] == cid and event["parse_state"] == "OK":
                                 newest = max(newest, event["source_time"])
+                                # 旧消息的已读状态可能刚更新，不回放正文，也不按消息逐条查询。
+                                if event.get("buyer_read") and event["source_time"] >= self.message_floor:
+                                    reads.append((cid, event["source_message_id"]))
                         if event["source_time"] is None or event["source_time"] >= since or wanted:
                             await self.ingest(event)
                             await self._report_own_history(event)
+                    if reads:
+                        await self.emit("buyer_reads", reads, durable=True)
                     if body.get("hasMore") == 0 or (not missing and models and oldest < since):
                         complete, reason = True, ""
                         break
